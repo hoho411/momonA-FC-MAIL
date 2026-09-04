@@ -4,7 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
-print("=== [腳本開始執行 - 附圖下載版] ===")
+print("=== [腳本開始執行 - 強制測試發送版] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
@@ -36,18 +36,18 @@ def send_telegram_message(message):
         "text": message[:4000],
     }
     r = requests.post(url, json=payload)
-    print(f"[Telegram Message]: {r.status_code}")
+    print(f"[Telegram 文字發送狀態碼]: {r.status_code}")
 
 def send_telegram_photo(image_url, headers):
     try:
-        # 下載 FC 的圖片（帶入原有的驗證 Header 以防圖片有防盜鏈）
+        print(f"--> 下載圖片中: {image_url}")
         img_res = requests.get(image_url, headers=headers, timeout=30)
         if img_res.status_code == 200:
             photo_url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
             files = {"photo": ("photo.jpg", img_res.content)}
             data = {"chat_id": TG_CHAT_ID}
             r = requests.post(photo_url, data=data, files=files)
-            print(f"[Telegram Photo Upload]: {r.status_code}")
+            print(f"[Telegram 圖片發送狀態碼]: {r.status_code}")
         else:
             print(f"圖片下載失敗，狀態碼: {img_res.status_code}")
     except Exception as e:
@@ -85,7 +85,7 @@ def check_momona_mail():
     print(f"--> API 狀態碼: {res.status_code}")
 
     if res.status_code != 200:
-        print(f"❌ API 請求失敗，回應內容: {res.text}")
+        print(f"❌ API 請求失敗: {res.text}")
         return
 
     data = res.json()
@@ -97,42 +97,38 @@ def check_momona_mail():
 
     print(f"--> 成功取得信件: ID={notification_id}, 標題={title}")
 
-    last_id = ""
-    if os.path.exists("last_id.txt"):
-        with open("last_id.txt", "r") as f:
-            last_id = f.read().strip()
+    # 強制發送測試（略過 last_id 檢查）
+    print("--> [測試模式] 強制呼叫 DeepL 翻譯並發送...")
+    trans_title = translate_with_deepl(title)
+    trans_body = translate_with_deepl(body)
 
-    if notification_id != last_id:
-        print("--> 發現新信件，呼叫 DeepL 翻譯中...")
-        trans_title = translate_with_deepl(title)
-        trans_body = translate_with_deepl(body)
+    msg_parts = [
+        "🌸 Momona FC Mail 🌸",
+        f"標題：{title} ({trans_title})",
+        "---------------------------",
+        "💌 [原文]",
+        body,
+        "---------------------------",
+        "✨ [繁中翻譯]",
+        trans_body,
+        "---------------------------",
+        "🔗 https://takanekofc.com/notification/AcWv_RRroYL5AmEZibuVm"
+    ]
 
-        msg_parts = [
-            "🌸 Momona FC Mail 🌸",
-            f"標題：{title} ({trans_title})",
-            "---------------------------",
-            "💌 [原文]",
-            body,
-            "---------------------------",
-            "✨ [繁中翻譯]",
-            trans_body,
-            "---------------------------",
-            "🔗 https://takanekofc.com/notification/AcWv_RRroYL5AmEZibuVm"
-        ]
+    # 1. 發送文字
+    send_telegram_message("\n\n".join(msg_parts))
 
-        # 1. 先發送文字內容
-        send_telegram_message("\n\n".join(msg_parts))
-        print("--> Telegram 文字訊息已送出！")
-
-        # 2. 若有附圖，下載並發送圖片
-        if image_url:
-            print(f"--> 偵測到附圖，下載發送中: {image_url}")
-            send_telegram_photo(image_url, headers)
-
-        with open("last_id.txt", "w") as f:
-            f.write(notification_id)
+    # 2. 如果有圖，下載並發送
+    if image_url:
+        print(f"--> 發現附圖，準備下載發送: {image_url}")
+        send_telegram_photo(image_url, headers)
     else:
-        print("--> 該信件與記錄相符，略過發送。")
+        print("--> 此封信件無附圖。")
+
+    # 寫入最後 ID
+    with open("last_id.txt", "w") as f:
+        f.write(notification_id)
+    print("--> last_id.txt 已更新！")
 
 if __name__ == "__main__":
     check_momona_mail()

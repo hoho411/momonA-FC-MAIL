@@ -3,13 +3,18 @@ name: Check Momona FC Mail
 on:
   schedule:
     - cron: '*/20 * * * *'  # 每 20 分鐘自動檢查一次
-  workflow_dispatch:        # 支援手動一鍵即時執行測試
+  workflow_dispatch:       # 支援手動一鍵即時執行測試
+
+permissions:
+  contents: write
 
 jobs:
   run-checker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -35,4 +40,10 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add last_id.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update last read mail id" && git pull --rebase origin main && git push)
+          if ! git diff --staged --quiet; then
+            git commit -m "Update last read mail id"
+            git pull --rebase origin main
+            git push origin main
+          else
+            echo "No changes to commit"
+          fi

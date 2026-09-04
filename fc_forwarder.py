@@ -4,7 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
-print("=== [腳本開始執行 - API 完整版] ===")
+print("=== [腳本開始執行 - 附圖下載版] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
@@ -29,14 +29,29 @@ def translate_with_deepl(text):
         print(f"翻譯失敗: {e}")
         return text
 
-def send_telegram(message):
+def send_telegram_message(message):
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     payload = {
         "chat_id": TG_CHAT_ID,
         "text": message[:4000],
     }
     r = requests.post(url, json=payload)
-    print(f"[Telegram API Response]: {r.status_code}")
+    print(f"[Telegram Message]: {r.status_code}")
+
+def send_telegram_photo(image_url, headers):
+    try:
+        # 下載 FC 的圖片（帶入原有的驗證 Header 以防圖片有防盜鏈）
+        img_res = requests.get(image_url, headers=headers, timeout=30)
+        if img_res.status_code == 200:
+            photo_url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
+            files = {"photo": ("photo.jpg", img_res.content)}
+            data = {"chat_id": TG_CHAT_ID}
+            r = requests.post(photo_url, data=data, files=files)
+            print(f"[Telegram Photo Upload]: {r.status_code}")
+        else:
+            print(f"圖片下載失敗，狀態碼: {img_res.status_code}")
+    except Exception as e:
+        print(f"發送圖片時發生錯誤: {e}")
 
 def clean_html(raw_html):
     if not raw_html:
@@ -104,11 +119,15 @@ def check_momona_mail():
             "---------------------------",
             "🔗 https://takanekofc.com/notification/AcWv_RRroYL5AmEZibuVm"
         ]
-        if image_url:
-            msg_parts.append(f"🖼 附圖: {image_url}")
 
-        send_telegram("\n\n".join(msg_parts))
-        print("--> Telegram 訊息已送出！")
+        # 1. 先發送文字內容
+        send_telegram_message("\n\n".join(msg_parts))
+        print("--> Telegram 文字訊息已送出！")
+
+        # 2. 若有附圖，下載並發送圖片
+        if image_url:
+            print(f"--> 偵測到附圖，下載發送中: {image_url}")
+            send_telegram_photo(image_url, headers)
 
         with open("last_id.txt", "w") as f:
             f.write(notification_id)

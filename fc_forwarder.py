@@ -42,7 +42,6 @@ for inp in inputs:
     if name:
         login_data[name] = val
 
-# 自動配對帳密欄位名稱
 for key in list(login_data.keys()):
     k_lower = key.lower()
     if "mail" in k_lower or "login" in k_lower or "user" in k_lower:

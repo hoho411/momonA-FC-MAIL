@@ -2,8 +2,8 @@ name: Check Momona FC Mail
 
 on:
   schedule:
-    - cron: '*/20 * * * *'  # 每 20 分鐘自動檢查一次
-  workflow_dispatch:       # 支援手動一鍵即時執行測試
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write

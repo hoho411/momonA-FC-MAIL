@@ -3,20 +3,28 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
+print("=== [腳本開始執行] ===")
+
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 DEEPL_KEY = os.getenv("DEEPL_API_KEY")
 FC_EMAIL = os.getenv("FC_USER")
 FC_PASSWORD = os.getenv("FC_PASS")
 
+print(f"環境變數檢查: TG_TOKEN={'OK' if TG_TOKEN else 'MISSING'}, DEEPL={'OK' if DEEPL_KEY else 'MISSING'}, FC_USER={'OK' if FC_EMAIL else 'MISSING'}")
+
 LOGIN_PAGE_URL = "https://takanekofc.com/login"
 LOGIN_POST_URL = "https://takanekofc.com/login"
 MAILBOX_URL = "https://takanekofc.com/mypage"
 
-translator = deepl.Translator(DEEPL_KEY)
+try:
+    translator = deepl.Translator(DEEPL_KEY)
+except Exception as e:
+    print(f"DeepL 初始化失敗: {e}")
+    translator = None
 
 def translate_with_deepl(text):
-    if not text.strip():
+    if not text.strip() or not translator:
         return ""
     result = translator.translate_text(text, target_lang="ZH-HANT")
     return result.text
@@ -49,14 +57,14 @@ def check_mailbox():
     }
 
     # 1. 取得 CSRF Token
-    print("--> 正在載入登入頁面...")
+    print("--> 1. 正在載入登入頁面...")
     res_login_page = session.get(LOGIN_PAGE_URL, headers=headers)
     soup_login = BeautifulSoup(res_login_page.text, "html.parser")
     csrf_token = get_csrf_token(soup_login)
-    print(f"--> CSRF Token: {'已取得' if csrf_token else '未搵到 (可能免 token)'}")
+    print(f"--> CSRF Token: {'已取得' if csrf_token else '未搵到'}")
 
     # 2. 登入
-    print("--> 正在嘗試登入...")
+    print("--> 2. 正在發送登入請求...")
     login_payload = {
         "email": FC_EMAIL,
         "password": FC_PASSWORD,
@@ -65,37 +73,35 @@ def check_mailbox():
         login_payload["_token"] = csrf_token
 
     res_post = session.post(LOGIN_POST_URL, data=login_payload, headers=headers)
-    print(f"--> 登入請求狀態碼: {res_post.status_code}")
+    print(f"--> 登入請求完成，狀態碼: {res_post.status_code}")
 
     # 3. 獲取 mypage
-    print(f"--> 前往目標頁面: {MAILBOX_URL}")
+    print(f"--> 3. 正在前往目標頁面: {MAILBOX_URL}")
     res_mypage = session.get(MAILBOX_URL, headers=headers)
     soup_mypage = BeautifulSoup(res_mypage.text, "html.parser")
-    print(f"--> mypage 頁面標題: {soup_mypage.title.string if soup_mypage.title else '無'}")
+    print(f"--> 目標頁面標題: {soup_mypage.title.string if soup_mypage.title else '無'}")
 
     # 4. 尋找信件區塊
     mail_card = soup_mypage.select_one(".c-mail-card, .mail-item, a[href*='/mail/'], a[href*='/messages/']")
     
     if not mail_card:
-        print("⚠️ 未能在 mypage 搵到符合條件嘅信件元素！")
-        # 測試連線用：嘗試直接向 Telegram 發一條測試訊息確認 TG 設定係咪正常
-        send_telegram("⚠️ GitHub Actions 測試成功連線！但官網信箱頁面暫時搵唔到信件元素，請檢查 mypage 網址或 HTML 結構。")
+        print("⚠️ 頁面上搵唔到信件元素，先發送測試訊息去 Telegram 驗證連線...")
+        send_telegram("⚠️ GitHub Actions 測試連線成功！Telegram 設定正常，但 takanekofc 頁面未對準信件欄位。")
         return
 
     mail_url = mail_card.get("href", "")
     if mail_url and not mail_url.startswith("http"):
         mail_url = "https://takanekofc.com" + mail_url
 
-    print(f"--> 搵到最新信件 URL: {mail_url}")
+    print(f"--> 4. 搵到最新信件 URL: {mail_url}")
 
     last_id = ""
     if os.path.exists("last_id.txt"):
         with open("last_id.txt", "r") as f:
             last_id = f.read().strip()
-    print(f"--> 本地記錄的 last_id: '{last_id}'")
 
     if mail_url != last_id:
-        print("--> 發現未推送新信件，開始抓取內文及翻譯...")
+        print("--> 發現新信件，開始抓取內文並調用 DeepL...")
         res_mail = session.get(mail_url, headers=headers)
         soup_mail = BeautifulSoup(res_mail.text, "html.parser")
 
@@ -105,7 +111,6 @@ def check_mailbox():
         body_div = soup_mail.select_one(".mail-content, .article-body, .c-mail-detail__body")
         body_text = body_div.get_text("\n", strip=True) if body_div else mail_card.get_text("\n", strip=True)
 
-        print("--> 呼叫 DeepL 翻譯中...")
         trans_title = translate_with_deepl(title_text)
         trans_body = translate_with_deepl(body_text)
 
@@ -124,7 +129,7 @@ def check_mailbox():
         with open("last_id.txt", "w") as f:
             f.write(mail_url)
     else:
-        print("--> 信件與上次相同，略過推送。")
+        print("--> 信件與上次記錄相同，略過發送。")
 
-if __name__ == "__main__":
-    check_mailbox()
+# 確保直接執行
+check_mailbox()

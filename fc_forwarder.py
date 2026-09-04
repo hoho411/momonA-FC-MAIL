@@ -4,7 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
-print("=== [腳本開始執行 - 強制測試發送版] ===")
+print("=== [腳本開始執行 - 完整除錯與全欄位圖片支援版] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
@@ -42,16 +42,19 @@ def send_telegram_photo(image_url, headers):
     try:
         print(f"--> 下載圖片中: {image_url}")
         img_res = requests.get(image_url, headers=headers, timeout=30)
+        print(f"--> 圖片下載狀態碼: {img_res.status_code}")
         if img_res.status_code == 200:
             photo_url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
             files = {"photo": ("photo.jpg", img_res.content)}
             data = {"chat_id": TG_CHAT_ID}
             r = requests.post(photo_url, data=data, files=files)
             print(f"[Telegram 圖片發送狀態碼]: {r.status_code}")
+            if r.status_code != 200:
+                print(f"❌ Telegram 發圖失敗回應: {r.text}")
         else:
-            print(f"圖片下載失敗，狀態碼: {img_res.status_code}")
+            print(f"❌ 圖片下載失敗，狀態碼: {img_res.status_code}")
     except Exception as e:
-        print(f"發送圖片時發生錯誤: {e}")
+        print(f"❌ 發送圖片時發生錯誤: {e}")
 
 def clean_html(raw_html):
     if not raw_html:
@@ -91,14 +94,44 @@ def check_momona_mail():
     data = res.json()
     notification_id = data.get("notificationId")
     title = data.get("title", "無標題")
-    body = clean_html(data.get("body01", ""))
-    image_rel = data.get("image02", "")
-    image_url = f"https://api.takanekofc.com/{image_rel}" if image_rel else ""
+    raw_body = data.get("body01", "")
+    body = clean_html(raw_body)
 
     print(f"--> 成功取得信件: ID={notification_id}, 標題={title}")
 
-    # 強制發送測試（略過 last_id 檢查）
-    print("--> [測試模式] 強制呼叫 DeepL 翻譯並發送...")
+    # 印出 API 回傳的所有欄位名稱，方便排查圖片到底是哪個 Key
+    print("--> [DEBUG] API 回傳包含的所有鍵值:", list(data.keys()))
+
+    # 1. 先從 JSON 頂層各個常見欄位找圖片
+    image_rel = (
+        data.get("image01") 
+        or data.get("image02") 
+        or data.get("image") 
+        or data.get("imageUrl") 
+        or data.get("thumbnail")
+        or ""
+    )
+
+    # 2. 如果頂層欄位沒有，檢查信件 HTML 內容裡面是否有 <img> 標籤
+    if not image_rel and "<img" in raw_body:
+        soup = BeautifulSoup(raw_body, "html.parser")
+        img_tag = soup.find("img")
+        if img_tag and img_tag.get("src"):
+            image_rel = img_tag["src"]
+            print(f"--> [DEBUG] 從內文 HTML 找到圖片標籤: {image_rel}")
+
+    # 組合完整圖片網址
+    image_url = ""
+    if image_rel:
+        if image_rel.startswith("http"):
+            image_url = image_rel
+        else:
+            image_url = f"https://api.takanekofc.com/{image_rel.lstrip('/')}"
+
+    print(f"--> [DEBUG] 最終解析出的圖片網址: {image_url}")
+
+    # 執行翻譯
+    print("--> 呼叫 DeepL 翻譯中...")
     trans_title = translate_with_deepl(title)
     trans_body = translate_with_deepl(body)
 
@@ -115,17 +148,17 @@ def check_momona_mail():
         "🔗 https://takanekofc.com/notification/AcWv_RRroYL5AmEZibuVm"
     ]
 
-    # 1. 發送文字
+    # 1. 發送文字到 Telegram
     send_telegram_message("\n\n".join(msg_parts))
 
-    # 2. 如果有圖，下載並發送
+    # 2. 如果有找到圖片，下載並發送到 Telegram
     if image_url:
-        print(f"--> 發現附圖，準備下載發送: {image_url}")
+        print(f"--> 準備發送圖片: {image_url}")
         send_telegram_photo(image_url, headers)
     else:
         print("--> 此封信件無附圖。")
 
-    # 寫入最後 ID
+    # 更新記錄
     with open("last_id.txt", "w") as f:
         f.write(notification_id)
     print("--> last_id.txt 已更新！")

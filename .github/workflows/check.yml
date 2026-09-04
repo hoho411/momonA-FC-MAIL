@@ -13,8 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -35,15 +33,8 @@ jobs:
           FC_AUTH_TOKEN: ${{ secrets.FC_AUTH_TOKEN }}
         run: python fc_forwarder.py
 
-      - name: Commit & Push last_id.txt
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add last_id.txt
-          if ! git diff --staged --quiet; then
-            git commit -m "Update last read mail id"
-            git pull --rebase origin main
-            git push origin main
-          else
-            echo "No changes to commit"
-          fi
+      - name: Commit & Push changes
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "Update last read mail id"
+          file_pattern: "last_id.txt"

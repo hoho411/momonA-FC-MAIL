@@ -4,7 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
-print("=== [腳本開始執行 - 圖片 403 修復版] ===")
+print("=== [腳本開始執行 - 圖片 403 終極修復版] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
@@ -38,58 +38,68 @@ def send_telegram_message(message):
     r = requests.post(url, json=payload)
     print(f"[Telegram 文字發送狀態碼]: {r.status_code}")
 
-def download_image_content(image_rel, bearer_token):
-    # 嘗試兩種網域名稱：api 網域與主站網域
-    clean_path = image_rel.lstrip('/')
+def download_image(image_rel, bearer_token):
+    path = image_rel.lstrip('/')
     candidate_urls = [
-        f"https://api.takanekofc.com/{clean_path}",
-        f"https://takanekofc.com/{clean_path}"
+        f"https://api.takanekofc.com/{path}",
+        f"https://takanekofc.com/{path}",
+        f"https://takanekofc.com/api/{path}",
     ]
-    
-    # 嘗試多種 Header 組合以繞過 403
-    header_attempts = [
-        # 模式 1: 偽裝瀏覽器直接訪問圖片（不帶 Token，只帶正常圖片請求頭）
+
+    header_profiles = [
         {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Authorization": f"Bearer {bearer_token}",
             "Referer": "https://takanekofc.com/",
+            "Origin": "https://takanekofc.com",
             "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         },
-        # 模式 2: 帶 Bearer Token
         {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Authorization": f"Bearer {bearer_token}",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Referer": "https://takanekofc.com/",
             "Accept": "*/*",
         },
-        # 模式 3: 完全乾淨的請求（防反代頭干擾）
         {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         }
     ]
 
-    for url in candidate_urls:
-        print(f"--> 嘗試圖片網址: {url}")
-        for idx, h in enumerate(header_attempts, 1):
+    for target_url in candidate_urls:
+        print(f"--> 嘗試請求圖片網址: {target_url}")
+        for idx, h in enumerate(header_profiles, 1):
             try:
-                res = requests.get(url, headers=h, timeout=20)
-                print(f"    [方案 {idx}] 狀態碼: {res.status_code}")
-                if res.status_code == 200 and len(res.content) > 1000:
+                res = requests.get(target_url, headers=h, timeout=20)
+                print(f"    [組合 {idx}] 狀態碼: {res.status_code}")
+                if res.status_code == 200 and len(res.content) > 500:
+                    print(f"    --> 成功抓取圖片！大小: {len(res.content)} bytes")
                     return res.content
             except Exception as e:
-                print(f"    [方案 {idx}] 請求異常: {e}")
+                print(f"    [組合 {idx}] 連線異常: {e}")
     return None
 
-def send_telegram_photo(img_bytes):
-    try:
-        photo_url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
-        files = {"photo": ("photo.jpg", img_bytes, "image/jpeg")}
-        data = {"chat_id": TG_CHAT_ID}
-        r = requests.post(photo_url, data=data, files=files)
-        print(f"[Telegram 圖片發送狀態碼]: {r.status_code}")
-        if r.status_code != 200:
-            print(f"❌ Telegram 發圖回應: {r.text}")
-    except Exception as e:
-        print(f"❌ 發送圖片至 Telegram 時出錯: {e}")
+def send_telegram_photo(img_bytes, fallback_url=None):
+    photo_url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
+    if img_bytes:
+        try:
+            files = {"photo": ("momona.jpg", img_bytes, "image/jpeg")}
+            data = {"chat_id": TG_CHAT_ID}
+            r = requests.post(photo_url, data=data, files=files)
+            print(f"[Telegram 圖片二進位推送狀態碼]: {r.status_code}")
+            if r.status_code == 200:
+                return
+            print(f"❌ Telegram 推送失敗: {r.text}")
+        except Exception as e:
+            print(f"❌ 本地推送出錯: {e}")
+
+    # 若二進位失敗或無法取得，嘗試直接送 URL 讓 Telegram 伺服器自抓
+    if fallback_url:
+        print(f"--> 嘗試由 Telegram 伺服器直接拉取: {fallback_url}")
+        try:
+            payload = {"chat_id": TG_CHAT_ID, "photo": fallback_url}
+            r = requests.post(photo_url, json=payload)
+            print(f"[Telegram URL 直拉狀態碼]: {r.status_code}")
+        except Exception as e:
+            print(f"❌ Telegram URL 拉取出錯: {e}")
 
 def clean_html(raw_html):
     if not raw_html:
@@ -135,7 +145,6 @@ def check_momona_mail():
 
     print(f"--> 成功取得信件: ID={notification_id}, 標題={title}")
 
-    # 執行翻譯
     print("--> 呼叫 DeepL 翻譯中...")
     trans_title = translate_with_deepl(title)
     trans_body = translate_with_deepl(body)
@@ -158,17 +167,13 @@ def check_momona_mail():
 
     # 2. 下載並發送圖片
     if image_rel:
-        print(f"--> 開始多方案下載圖片: {image_rel}")
-        img_bytes = download_image_content(image_rel, clean_token)
-        if img_bytes:
-            print("--> 圖片下載成功，傳送至 Telegram...")
-            send_telegram_photo(img_bytes)
-        else:
-            print("❌ 所有圖片下載方案均失敗 (403/404)")
+        print(f"--> 偵測到附圖欄位: {image_rel}")
+        img_bytes = download_image(image_rel, clean_token)
+        direct_url = f"https://takanekofc.com/{image_rel.lstrip('/')}"
+        send_telegram_photo(img_bytes, fallback_url=direct_url)
     else:
         print("--> 此封信件無附圖。")
 
-    # 更新記錄
     with open("last_id.txt", "w") as f:
         f.write(notification_id)
     print("--> last_id.txt 已更新！")

@@ -3,7 +3,7 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
-print("=== [腳本開始執行] ===")
+print("=== [腳本開始執行 - V2] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
@@ -64,7 +64,7 @@ def check_mailbox():
     res_login_page = session.get(LOGIN_PAGE_URL, headers=headers)
     soup_login = BeautifulSoup(res_login_page.text, "html.parser")
     csrf_token = get_csrf_token(soup_login)
-    print(f"--> CSRF Token: {'已取得' if csrf_token else '未搵到 (可能免 token)'}")
+    print(f"--> CSRF Token: {'已取得' if csrf_token else '未搵到'}")
 
     # 2. 發送登入請求
     print("--> 2. 正在發送登入請求...")
@@ -94,7 +94,6 @@ def check_mailbox():
             target_url = "https://takanekofc.com" + target_url
         print(f"--> 4. 搵到最新信件連結: {target_url}")
     else:
-        # 如果通知列表頁面本身就係單一長列表卡片
         cards = soup_list.select(".p-notification, .c-card, li, article")
         print(f"--> 列表頁找到 {len(cards)} 個區塊，正在檢查內文...")
 
@@ -103,7 +102,6 @@ def check_mailbox():
         with open("last_id.txt", "r") as f:
             last_id = f.read().strip()
 
-    # 檢查是否有新信件
     current_identifier = target_url if target_url else (cards[0].get_text(strip=True)[:40] if cards else "")
 
     if not current_identifier:
@@ -116,12 +114,11 @@ def check_mailbox():
         
         if target_url:
             res_detail = session.get(target_url, headers=headers)
-            soup_detail = BeautifulSoup(res_detail.detail, "html.parser") if hasattr(res_detail, 'detail') else BeautifulSoup(res_detail.text, "html.parser")
+            soup_detail = BeautifulSoup(res_detail.text, "html.parser")
             body_text = soup_detail.get_text("\n", strip=True)
         else:
             body_text = cards[0].get_text("\n", strip=True)
 
-        # 整理內文前 500 字，避免過長
         content_preview = body_text[:1200]
 
         print("--> 呼叫 DeepL 翻譯中...")

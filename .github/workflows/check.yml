@@ -27,6 +27,7 @@ jobs:
           DEEPL_API_KEY: ${{ secrets.DEEPL_API_KEY }}
           FC_USER: ${{ secrets.FC_USER }}
           FC_PASS: ${{ secrets.FC_PASS }}
+          FC_AUTH_TOKEN: ${{ secrets.FC_AUTH_TOKEN }}
         run: python fc_forwarder.py
 
       - name: Commit & Push last_id.txt

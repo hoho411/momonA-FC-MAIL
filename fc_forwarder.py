@@ -59,14 +59,12 @@ def check_mailbox():
         "Referer": LOGIN_PAGE_URL
     }
 
-    # 1. 取得登入頁面與 CSRF Token
     print("--> 1. 正在載入登入頁面...")
     res_login_page = session.get(LOGIN_PAGE_URL, headers=headers)
     soup_login = BeautifulSoup(res_login_page.text, "html.parser")
     csrf_token = get_csrf_token(soup_login)
     print(f"--> CSRF Token: {'已取得' if csrf_token else '未搵到'}")
 
-    # 2. 發送登入請求
     print("--> 2. 正在發送登入請求...")
     login_payload = {
         "email": FC_EMAIL,
@@ -78,12 +76,10 @@ def check_mailbox():
     res_post = session.post(LOGIN_POST_URL, data=login_payload, headers=headers)
     print(f"--> 登入請求完成，狀態碼: {res_post.status_code}")
 
-    # 3. 前往 Momona 專屬信箱列表
     print(f"--> 3. 正在前往信箱列表: {MAIL_LIST_URL}")
     res_list = session.get(MAIL_LIST_URL, headers=headers)
     soup_list = BeautifulSoup(res_list.text, "html.parser")
 
-    # 尋找信件列表中的連結項
     links = soup_list.find_all("a", href=True)
     mail_links = [a['href'] for a in links if '/notification/' in a['href'] and a['href'] != '/notification/AcWv_RRroYL5AmEZibuVm']
 

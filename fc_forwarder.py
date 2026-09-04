@@ -4,7 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
-print("=== [腳本開始執行 - 圖片 403 終極修復版] ===")
+print("=== [Momona FC Mail - 正式自動巡檢上線版] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
@@ -65,16 +65,13 @@ def download_image(image_rel, bearer_token):
     ]
 
     for target_url in candidate_urls:
-        print(f"--> 嘗試請求圖片網址: {target_url}")
-        for idx, h in enumerate(header_profiles, 1):
+        for h in header_profiles:
             try:
                 res = requests.get(target_url, headers=h, timeout=20)
-                print(f"    [組合 {idx}] 狀態碼: {res.status_code}")
                 if res.status_code == 200 and len(res.content) > 500:
-                    print(f"    --> 成功抓取圖片！大小: {len(res.content)} bytes")
                     return res.content
-            except Exception as e:
-                print(f"    [組合 {idx}] 連線異常: {e}")
+            except Exception:
+                pass
     return None
 
 def send_telegram_photo(img_bytes, fallback_url=None):
@@ -87,13 +84,10 @@ def send_telegram_photo(img_bytes, fallback_url=None):
             print(f"[Telegram 圖片二進位推送狀態碼]: {r.status_code}")
             if r.status_code == 200:
                 return
-            print(f"❌ Telegram 推送失敗: {r.text}")
         except Exception as e:
             print(f"❌ 本地推送出錯: {e}")
 
-    # 若二進位失敗或無法取得，嘗試直接送 URL 讓 Telegram 伺服器自抓
     if fallback_url:
-        print(f"--> 嘗試由 Telegram 伺服器直接拉取: {fallback_url}")
         try:
             payload = {"chat_id": TG_CHAT_ID, "photo": fallback_url}
             r = requests.post(photo_url, json=payload)
@@ -128,12 +122,9 @@ def check_momona_mail():
         "Referer": "https://takanekofc.com/",
     }
 
-    print(f"--> 正在請求 API: {API_URL}")
     res = requests.get(API_URL, headers=headers)
-    print(f"--> API 狀態碼: {res.status_code}")
-
     if res.status_code != 200:
-        print(f"❌ API 請求失敗: {res.text}")
+        print(f"❌ API 請求失敗，狀態碼: {res.status_code}")
         return
 
     data = res.json()
@@ -143,40 +134,48 @@ def check_momona_mail():
     body = clean_html(raw_body)
     image_rel = data.get("image02", "")
 
-    print(f"--> 成功取得信件: ID={notification_id}, 標題={title}")
+    # 讀取已記錄的最後信件 ID
+    last_id = ""
+    if os.path.exists("last_id.txt"):
+        with open("last_id.txt", "r") as f:
+            last_id = f.read().strip()
 
-    print("--> 呼叫 DeepL 翻譯中...")
-    trans_title = translate_with_deepl(title)
-    trans_body = translate_with_deepl(body)
+    # 判斷是否為新信件
+    if notification_id != last_id:
+        print(f"--> 偵測到新信件！ID={notification_id}, 標題={title}")
+        print("--> 呼叫 DeepL 翻譯中...")
+        trans_title = translate_with_deepl(title)
+        trans_body = translate_with_deepl(body)
 
-    msg_parts = [
-        "🌸 Momona FC Mail 🌸",
-        f"標題：{title} ({trans_title})",
-        "---------------------------",
-        "💌 [原文]",
-        body,
-        "---------------------------",
-        "✨ [繁中翻譯]",
-        trans_body,
-        "---------------------------",
-        "🔗 https://takanekofc.com/notification/AcWv_RRroYL5AmEZibuVm"
-    ]
+        msg_parts = [
+            "🌸 Momona FC Mail 🌸",
+            f"標題：{title} ({trans_title})",
+            "---------------------------",
+            "💌 [原文]",
+            body,
+            "---------------------------",
+            "✨ [繁中翻譯]",
+            trans_body,
+            "---------------------------",
+            "🔗 https://takanekofc.com/notification/AcWv_RRroYL5AmEZibuVm"
+        ]
 
-    # 1. 發送文字
-    send_telegram_message("\n\n".join(msg_parts))
+        # 1. 發送文字
+        send_telegram_message("\n\n".join(msg_parts))
 
-    # 2. 下載並發送圖片
-    if image_rel:
-        print(f"--> 偵測到附圖欄位: {image_rel}")
-        img_bytes = download_image(image_rel, clean_token)
-        direct_url = f"https://takanekofc.com/{image_rel.lstrip('/')}"
-        send_telegram_photo(img_bytes, fallback_url=direct_url)
+        # 2. 發送圖片
+        if image_rel:
+            print(f"--> 偵測到附圖，下載發送中...")
+            img_bytes = download_image(image_rel, clean_token)
+            direct_url = f"https://takanekofc.com/{image_rel.lstrip('/')}"
+            send_telegram_photo(img_bytes, fallback_url=direct_url)
+
+        # 3. 寫入最新 ID 防止重複發送
+        with open("last_id.txt", "w") as f:
+            f.write(notification_id)
+        print("--> 信件已發送並記錄至 last_id.txt！")
     else:
-        print("--> 此封信件無附圖。")
-
-    with open("last_id.txt", "w") as f:
-        f.write(notification_id)
-    print("--> last_id.txt 已更新！")
+        print(f"--> 最新信件 (ID: {notification_id}) 已發送過，略過。")
 
 if __name__ == "__main__":
     check_momona_mail()

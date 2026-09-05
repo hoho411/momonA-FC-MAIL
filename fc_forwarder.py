@@ -4,13 +4,15 @@ import requests
 from bs4 import BeautifulSoup
 import deepl
 
-print("=== [Momona FC Mail - 正式自動巡檢上線版] ===")
+print("=== [Momona FC Mail - 自動刷新 Token 上線版] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 DEEPL_KEY = os.getenv("DEEPL_API_KEY")
+FC_REFRESH_TOKEN = os.getenv("FC_REFRESH_TOKEN")
 FC_AUTH_TOKEN = os.getenv("FC_AUTH_TOKEN")
 
+REFRESH_URL = "https://api.takanekofc.com/auth/refresh"
 API_URL = "https://api.takanekofc.com/auth/notifications/AcWv_RRroYL5AmEZibuVm"
 
 try:
@@ -18,6 +20,36 @@ try:
 except Exception as e:
     print(f"DeepL 初始化失敗: {e}")
     translator = None
+
+def get_valid_access_token():
+    """優先使用 Refresh Token 自動取得最新的 Access Token"""
+    if FC_REFRESH_TOKEN:
+        print("--> 正在透過 Refresh Token 向伺服器換取最新 Access Token...")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Origin": "https://takanekofc.com",
+            "Referer": "https://takanekofc.com/",
+        }
+        payload = {"refreshToken": FC_REFRESH_TOKEN.strip()}
+        try:
+            res = requests.post(REFRESH_URL, json=payload, headers=headers, timeout=15)
+            if res.status_code == 200:
+                data = res.json()
+                new_token = data.get("accessToken")
+                if new_token:
+                    print("✅ 成功刷新並取得全新 Access Token！")
+                    return new_token
+            print(f"⚠️ Refresh Token 交換失敗 (狀態碼: {res.status_code})，改用備用 Token")
+        except Exception as e:
+            print(f"⚠️ 請求刷新 Token 時出錯: {e}，改用備用 Token")
+
+    # 備用方案：使用原本手動填寫的 FC_AUTH_TOKEN
+    token = FC_AUTH_TOKEN.strip() if FC_AUTH_TOKEN else ""
+    if token.startswith("Bearer "):
+        token = token[7:].strip()
+    return token
 
 def translate_with_deepl(text):
     if not text.strip() or not translator:
@@ -105,13 +137,10 @@ def clean_html(raw_html):
     return re.sub(r'\n{3,}', '\n\n', text)
 
 def check_momona_mail():
-    if not FC_AUTH_TOKEN:
-        print("❌ 錯誤: 未找到 FC_AUTH_TOKEN Secrets")
+    clean_token = get_valid_access_token()
+    if not clean_token:
+        print("❌ 錯誤: 無法取得任何有效的 Access Token 或 Refresh Token")
         return
-
-    clean_token = FC_AUTH_TOKEN.strip()
-    if clean_token.startswith("Bearer "):
-        clean_token = clean_token[7:].strip()
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -134,13 +163,11 @@ def check_momona_mail():
     body = clean_html(raw_body)
     image_rel = data.get("image02", "")
 
-    # 讀取已記錄的最後信件 ID
     last_id = ""
     if os.path.exists("last_id.txt"):
         with open("last_id.txt", "r") as f:
             last_id = f.read().strip()
 
-    # 判斷是否為新信件
     if notification_id != last_id:
         print(f"--> 偵測到新信件！ID={notification_id}, 標題={title}")
         print("--> 呼叫 DeepL 翻譯中...")
@@ -165,12 +192,12 @@ def check_momona_mail():
 
         # 2. 發送圖片
         if image_rel:
-            print(f"--> 偵測到附圖，下載發送中...")
+            print("--> 偵測到附圖，下載發送中...")
             img_bytes = download_image(image_rel, clean_token)
             direct_url = f"https://takanekofc.com/{image_rel.lstrip('/')}"
             send_telegram_photo(img_bytes, fallback_url=direct_url)
 
-        # 3. 寫入最新 ID 防止重複發送
+        # 3. 記錄已送出的信件 ID
         with open("last_id.txt", "w") as f:
             f.write(notification_id)
         print("--> 信件已發送並記錄至 last_id.txt！")

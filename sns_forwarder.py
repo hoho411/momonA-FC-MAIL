@@ -39,28 +39,46 @@ def send_to_tg(text):
 def main():
     state = load_state()
     
+    # 使用穩定的 Nitter 公開 RSS 服務
+    nitter_instances = [
+        "https://nitter.privacydev.net",
+        "https://nitter.poast.org",
+        "https://nitter.lucabased.xyz"
+    ]
+
     for username in X_TARGETS:
-        try:
-            print(f"--> 正在檢查 @{username} ...")
-            # 使用公開穩定的 RSSHub 節點轉譯 X 动态
-            rss_url = f"https://rsshub.app/twitter/user/{username}"
-            headers = {"User-Agent": "Mozilla/5.0"}
-            res = requests.get(rss_url, headers=headers, timeout=15)
-            
-            if res.status_code != 200:
-                print(f"⚠️ 無法讀取 @{username} RSS (狀態碼: {res.status_code})")
+        success = False
+        print(f"--> 正在檢查 @{username} ...")
+        
+        for instance in nitter_instances:
+            try:
+                rss_url = f"{instance}/{username}/rss"
+                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.-64; x64)"}
+                res = requests.get(rss_url, headers=headers, timeout=15)
+                
+                if res.status_code == 200:
+                    root = ET.fromstring(res.content)
+                    items = root.findall(".//item")
+                    if items is not None:
+                        success = True
+                        break
+            except Exception:
                 continue
 
-            root = ET.fromstring(res.content)
+        if not success:
+            print(f"⚠️ 無法讀取 @{username} (所有節點連線失敗)")
+            continue
+
+        try:
             items = root.findall(".//item")
             if not items:
+                print(f"➖ @{username} 暫無貼文")
                 continue
 
-            # 取得最新的一則貼文 Link 或 Guid 作為識別
             latest_item = items[0]
             link = latest_item.find("link").text
-            title = latest_item.find("title").text
-            pub_date = latest_item.find("pubDate").text
+            # 將 nitter 連結自動轉回正常的 x.com 連結方便閱讀
+            link = link.replace("nitter.privacydev.net", "x.com").replace("nitter.poast.org", "x.com").replace("nitter.lucabased.xyz", "x.com")
 
             last_link = state.get(username)
 
@@ -69,30 +87,27 @@ def main():
                 print(f"✅ @{username} 首次初始化成功")
                 continue
 
-            # 找出新貼文
             new_items = []
             for item in items:
-                item_link = item.find("link").text
-                if item_link == last_link:
+                i_link = item.find("link").text
+                i_link = i_link.replace("nitter.privacydev.net", "x.com").replace("nitter.poast.org", "x.com").replace("nitter.lucabased.xyz", "x.com")
+                if i_link == last_link:
                     break
-                new_items.append(item)
+                new_items.append((i_link, item))
 
             if not new_items:
                 print(f"➖ @{username} 暫無新推文")
                 continue
 
-            # 由舊到新發送
-            for item in reversed(new_items):
-                i_link = item.find("link").text
-                i_title = item.find("title").text
-                
-                text = f"🐦 【@{username} X 更新】\n\n{i_title}\n\n🔗 {i_link}"
+            for i_link, item in reversed(new_items):
+                title = item.find("title").text if item.find("title") is not None else "有新動態"
+                text = f"🐦 【@{username} X 更新】\n\n{title}\n\n🔗 {i_link}"
                 send_to_tg(text)
                 print(f"📨 已推送推文: {i_link}")
                 state[username] = i_link
 
         except Exception as e:
-            print(f"❌ 處理 @{username} 發生錯誤: {e}")
+            print(f"❌ 解析 @{username} RSS 時發生錯誤: {e}")
 
     save_state(state)
 

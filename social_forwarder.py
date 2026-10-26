@@ -9,7 +9,7 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID")
 STATE_FILE = "social_state.json"
 
 X_TARGETS = [
-    "matsumoto_momo_",
+    "momonamatsumoto",
     "RainTree_RT",
     "suzuno_mio",
     "endo_rino_",

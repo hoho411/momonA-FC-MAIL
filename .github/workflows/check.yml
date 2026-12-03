@@ -25,13 +25,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install requests beautifulsoup4 deepl
+          pip install -U requests beautifulsoup4 google-genai
 
       - name: Run script
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          DEEPL_API_KEY: ${{ secrets.DEEPL_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FC_USER: ${{ secrets.FC_USER }}
           FC_PASS: ${{ secrets.FC_PASS }}
           FC_AUTH_TOKEN: ${{ secrets.FC_AUTH_TOKEN }}

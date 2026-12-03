@@ -3,13 +3,13 @@ import re
 import sys
 import requests
 from bs4 import BeautifulSoup
-import deepl
+from google import genai
 
 print("=== [Momona FC Mail - 官方完整列表動態版] ===")
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
-DEEPL_KEY = os.getenv("DEEPL_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FC_REFRESH_TOKEN = os.getenv("FC_REFRESH_TOKEN")
 FC_AUTH_TOKEN = os.getenv("FC_AUTH_TOKEN")
 
@@ -17,12 +17,13 @@ REFRESH_URL = "https://api.takanekofc.com/auth/refresh"
 LIST_API_URL = "https://api.takanekofc.com/auth/notifications?notificationType=message&offset=0&limit=50&orderType=2&readType=all"
 LAST_ID_FILE = "last_id.txt"
 MAX_SAVED_IDS = 50
+GEMINI_MODEL = "gemini-4-hydrogen"
 
 try:
-    translator = deepl.Translator(DEEPL_KEY) if DEEPL_KEY else None
+    genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 except Exception as e:
-    print(f"DeepL 初始化失敗: {e}")
-    translator = None
+    print(f"Gemini 初始化失敗: {e}")
+    genai_client = None
 
 
 def send_telegram_message(message):
@@ -93,14 +94,26 @@ def get_valid_access_token():
     return token
 
 
-def translate_with_deepl(text):
-    if not text.strip() or not translator:
+def translate_with_gemini(text):
+    if not text.strip():
         return ""
+    if not genai_client:
+        print("⚠️ 未設定 GEMINI_API_KEY，略過翻譯")
+        return "(未設定 GEMINI_API_KEY)"
     try:
-        result = translator.translate_text(text, source_lang="JA", target_lang="ZH-HANT")
-        return result.text
+        interaction = genai_client.interactions.create(
+            model=GEMINI_MODEL,
+            system_instruction=(
+                "你是專業的日本偶像 Fan Club Mail 翻譯員。"
+                "請將使用者提供的日文內容自然流暢地翻譯成繁體中文，保留原本的語氣與情感。"
+                "只輸出翻譯後的繁體中文結果，不要附加任何解釋、標題或額外文字。"
+            ),
+            input=text,
+            store=False,
+        )
+        return (interaction.output_text or "").strip() or "(翻譯失敗)"
     except Exception as e:
-        print(f"翻譯失敗: {e}")
+        print(f"Gemini 翻譯失敗: {e}")
         return "(翻譯失敗)"
 
 
@@ -229,7 +242,6 @@ def check_momona_mail():
 
     sent_ids = load_sent_ids()
     if not sent_ids:
-        # 初次執行只發最新一封，避免一次洗版歷史信件
         pending_items = [items[0]]
     else:
         pending_items = []
@@ -238,7 +250,7 @@ def check_momona_mail():
             if item_nid in sent_ids:
                 break
             pending_items.append(item)
-        pending_items.reverse()  # 由舊到新依序發送
+        pending_items.reverse()
 
     if not pending_items:
         latest_id = items[0].get("notificationId") or items[0].get("notificationReservationId")
@@ -268,11 +280,9 @@ def check_momona_mail():
         body = "\n\n".join(p for p in body_parts if p)
 
         print(f"--> 處理新信件: ID={notification_id}, 標題={title}")
-        print("--> 呼叫 DeepL 翻譯中...")
-        trans_title = translate_with_deepl(title)
-        trans_body = translate_with_deepl(body)
-
-        web_link = f"https://takanekofc.com/notification/{reservation_id}"
+        print("--> 呼叫 Gemini 4 翻譯中...")
+        trans_title = translate_with_gemini(title)
+        trans_body = translate_with_gemini(body)
 
         msg_parts = [
             "🌸 Momona FC Mail 🌸",
@@ -283,8 +293,6 @@ def check_momona_mail():
             "---------------------------",
             "✨ [繁中翻譯]",
             trans_body,
-            "---------------------------",
-            f"🔗 {web_link}",
         ]
 
         if not send_telegram_message("\n\n".join(msg_parts)):

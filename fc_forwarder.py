@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import requests
 from bs4 import BeautifulSoup
 import deepl
@@ -14,12 +15,54 @@ FC_AUTH_TOKEN = os.getenv("FC_AUTH_TOKEN")
 
 REFRESH_URL = "https://api.takanekofc.com/auth/refresh"
 LIST_API_URL = "https://api.takanekofc.com/auth/notifications?notificationType=message&offset=0&limit=50&orderType=2&readType=all"
+LAST_ID_FILE = "last_id.txt"
+MAX_SAVED_IDS = 50
 
 try:
-    translator = deepl.Translator(DEEPL_KEY)
+    translator = deepl.Translator(DEEPL_KEY) if DEEPL_KEY else None
 except Exception as e:
     print(f"DeepL 初始化失敗: {e}")
     translator = None
+
+
+def send_telegram_message(message):
+    if not TG_TOKEN or not TG_CHAT_ID:
+        print("❌ 缺少 TG_BOT_TOKEN 或 TG_CHAT_ID")
+        return False
+
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    chunks = []
+    current = ""
+    for line in message.splitlines(keepends=True):
+        if len(current) + len(line) > 4000:
+            if current:
+                chunks.append(current.rstrip())
+                current = ""
+            while len(line) > 4000:
+                chunks.append(line[:4000])
+                line = line[4000:]
+        current += line
+    if current.strip():
+        chunks.append(current.rstrip())
+
+    all_ok = True
+    for idx, chunk in enumerate(chunks, 1):
+        try:
+            r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": chunk}, timeout=15)
+            print(f"[Telegram 文字發送狀態碼 ({idx}/{len(chunks)})]: {r.status_code}")
+            if r.status_code != 200:
+                print(f"❌ Telegram 回應錯誤: {r.text}")
+                all_ok = False
+        except Exception as e:
+            print(f"❌ Telegram 發送異常: {e}")
+            all_ok = False
+    return all_ok
+
+
+def notify_error(reason):
+    print(f"❌ {reason}")
+    send_telegram_message(f"⚠️ Momona FC Mail 執行異常\n\n{reason}")
+
 
 def get_valid_access_token():
     if FC_REFRESH_TOKEN:
@@ -49,24 +92,17 @@ def get_valid_access_token():
         token = token[7:].strip()
     return token
 
+
 def translate_with_deepl(text):
     if not text.strip() or not translator:
         return ""
     try:
-        result = translator.translate_text(text, target_lang="ZH-HANT")
+        result = translator.translate_text(text, source_lang="JA", target_lang="ZH-HANT")
         return result.text
     except Exception as e:
         print(f"翻譯失敗: {e}")
-        return text
+        return "(翻譯失敗)"
 
-def send_telegram_message(message):
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TG_CHAT_ID,
-        "text": message[:4000],
-    }
-    r = requests.post(url, json=payload)
-    print(f"[Telegram 文字發送狀態碼]: {r.status_code}")
 
 def download_image(image_rel, bearer_token):
     path = image_rel.lstrip('/')
@@ -91,7 +127,7 @@ def download_image(image_rel, bearer_token):
         },
         {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        }
+        },
     ]
 
     for target_url in candidate_urls:
@@ -104,26 +140,30 @@ def download_image(image_rel, bearer_token):
                 pass
     return None
 
+
 def send_telegram_photo(img_bytes, fallback_url=None):
     photo_url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
     if img_bytes:
         try:
             files = {"photo": ("momona.jpg", img_bytes, "image/jpeg")}
             data = {"chat_id": TG_CHAT_ID}
-            r = requests.post(photo_url, data=data, files=files)
+            r = requests.post(photo_url, data=data, files=files, timeout=20)
             print(f"[Telegram 圖片發送狀態碼]: {r.status_code}")
             if r.status_code == 200:
-                return
+                return True
         except Exception as e:
             print(f"❌ 圖片推送出錯: {e}")
 
     if fallback_url:
         try:
             payload = {"chat_id": TG_CHAT_ID, "photo": fallback_url}
-            r = requests.post(photo_url, json=payload)
+            r = requests.post(photo_url, json=payload, timeout=20)
             print(f"[Telegram URL 直發狀態碼]: {r.status_code}")
+            return r.status_code == 200
         except Exception as e:
             print(f"❌ Telegram URL 直發失敗: {e}")
+    return False
+
 
 def clean_html(raw_html):
     if not raw_html:
@@ -134,11 +174,25 @@ def clean_html(raw_html):
     text = text.replace("{{nickname}}", "").strip()
     return re.sub(r'\n{3,}', '\n\n', text)
 
+
+def load_sent_ids():
+    if not os.path.exists(LAST_ID_FILE):
+        return []
+    with open(LAST_ID_FILE, "r", encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def save_sent_ids(sent_ids):
+    trimmed = sent_ids[-MAX_SAVED_IDS:]
+    with open(LAST_ID_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(trimmed) + "\n")
+
+
 def check_momona_mail():
     clean_token = get_valid_access_token()
     if not clean_token:
-        print("❌ 錯誤: 無法取得任何有效的 Token")
-        return
+        notify_error("無法取得任何有效的 FC Token，請檢查 FC_REFRESH_TOKEN 或 FC_AUTH_TOKEN。")
+        sys.exit(1)
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -150,52 +204,70 @@ def check_momona_mail():
     }
 
     print(f"--> 正在拉取通知信清單: {LIST_API_URL}")
-    res = requests.get(LIST_API_URL, headers=headers)
-    print(f"--> 清單 API 狀態碼: {res.status_code}")
+    try:
+        res = requests.get(LIST_API_URL, headers=headers, timeout=15)
+    except Exception as e:
+        notify_error(f"拉取清單 API 連線失敗: {e}")
+        sys.exit(1)
 
+    print(f"--> 清單 API 狀態碼: {res.status_code}")
     if res.status_code != 200:
-        print(f"❌ 取得清單失敗: {res.text}")
-        return
+        notify_error(f"取得清單失敗 (HTTP {res.status_code})，可能 Token 已過期，請更新 Secret。\n{res.text[:300]}")
+        sys.exit(1)
 
     list_data = res.json()
-    items = []
     if isinstance(list_data, list):
         items = list_data
     elif isinstance(list_data, dict):
         items = list_data.get("notifications") or list_data.get("items") or list_data.get("data") or []
+    else:
+        items = []
 
     if not items:
         print("⚠️ 未找到任何信件資料")
         return
 
-    # 清單第一項為最新信件
-    latest_item = items[0]
-    reservation_id = latest_item.get("notificationReservationId") or latest_item.get("notificationId")
-    item_title = latest_item.get("title", "無標題")
-
-    print(f"--> 最新一封信件: 標題={item_title}, ReservationID={reservation_id}")
-
-    # 取得信件完整詳情（內文與圖片）
-    detail_url = f"https://api.takanekofc.com/auth/notifications/{reservation_id}"
-    detail_res = requests.get(detail_url, headers=headers)
-    if detail_res.status_code == 200:
-        mail_data = detail_res.json()
+    sent_ids = load_sent_ids()
+    if not sent_ids:
+        # 初次執行只發最新一封，避免一次洗版歷史信件
+        pending_items = [items[0]]
     else:
-        mail_data = latest_item
+        pending_items = []
+        for item in items:
+            item_nid = item.get("notificationId") or item.get("notificationReservationId")
+            if item_nid in sent_ids:
+                break
+            pending_items.append(item)
+        pending_items.reverse()  # 由舊到新依序發送
 
-    notification_id = mail_data.get("notificationId") or reservation_id
-    title = mail_data.get("title", item_title)
-    raw_body = mail_data.get("body01", "")
-    body = clean_html(raw_body)
-    image_rel = mail_data.get("image02") or mail_data.get("image01") or ""
+    if not pending_items:
+        latest_id = items[0].get("notificationId") or items[0].get("notificationReservationId")
+        print(f"--> 目前無新信件 (最新 ID: {latest_id})，略過。")
+        return
 
-    last_id = ""
-    if os.path.exists("last_id.txt"):
-        with open("last_id.txt", "r") as f:
-            last_id = f.read().strip()
+    print(f"--> 偵測到 {len(pending_items)} 封新信件！")
 
-    if notification_id != last_id:
-        print(f"--> 偵測到新信件！ID={notification_id}, 標題={title}")
+    for item in pending_items:
+        reservation_id = item.get("notificationReservationId") or item.get("notificationId")
+        item_title = item.get("title", "無標題")
+
+        detail_url = f"https://api.takanekofc.com/auth/notifications/{reservation_id}"
+        try:
+            detail_res = requests.get(detail_url, headers=headers, timeout=15)
+            mail_data = detail_res.json() if detail_res.status_code == 200 else item
+        except Exception as e:
+            print(f"⚠️ 取得信件詳情失敗 ({reservation_id}): {e}，改用清單資料")
+            mail_data = item
+
+        notification_id = mail_data.get("notificationId") or reservation_id
+        if notification_id in sent_ids:
+            continue
+
+        title = mail_data.get("title", item_title)
+        body_parts = [clean_html(mail_data.get(k, "")) for k in ("body01", "body02")]
+        body = "\n\n".join(p for p in body_parts if p)
+
+        print(f"--> 處理新信件: ID={notification_id}, 標題={title}")
         print("--> 呼叫 DeepL 翻譯中...")
         trans_title = translate_with_deepl(title)
         trans_body = translate_with_deepl(body)
@@ -204,7 +276,7 @@ def check_momona_mail():
 
         msg_parts = [
             "🌸 Momona FC Mail 🌸",
-            f"標題：{title} ({trans_title})",
+            f"標題：{title}" + (f" ({trans_title})" if trans_title else ""),
             "---------------------------",
             "💌 [原文]",
             body,
@@ -212,25 +284,29 @@ def check_momona_mail():
             "✨ [繁中翻譯]",
             trans_body,
             "---------------------------",
-            f"🔗 {web_link}"
+            f"🔗 {web_link}",
         ]
 
-        # 1. 發送文字
-        send_telegram_message("\n\n".join(msg_parts))
+        if not send_telegram_message("\n\n".join(msg_parts)):
+            print(f"❌ 信件 {notification_id} 發送至 Telegram 失敗，保留狀態待下次重試。")
+            sys.exit(1)
 
-        # 2. 發送圖片
-        if image_rel:
+        image_rels = []
+        for img_key in ("image01", "image02", "image03", "image04"):
+            val = mail_data.get(img_key)
+            if val and val not in image_rels:
+                image_rels.append(val)
+
+        for image_rel in image_rels:
             print(f"--> 發現附圖，下載發送中: {image_rel}")
             img_bytes = download_image(image_rel, clean_token)
             direct_url = f"https://takanekofc.com/{image_rel.lstrip('/')}"
             send_telegram_photo(img_bytes, fallback_url=direct_url)
 
-        # 3. 記錄最新 ID 防止重複推送
-        with open("last_id.txt", "w") as f:
-            f.write(notification_id)
-        print("--> last_id.txt 更新完成！")
-    else:
-        print(f"--> 最新信件 (ID: {notification_id}) 已發送過，略過。")
+        sent_ids.append(notification_id)
+        save_sent_ids(sent_ids)
+        print(f"--> last_id.txt 已更新 (ID: {notification_id})")
+
 
 if __name__ == "__main__":
     check_momona_mail()

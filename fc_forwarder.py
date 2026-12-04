@@ -17,7 +17,14 @@ REFRESH_URL = "https://api.takanekofc.com/auth/refresh"
 LIST_API_URL = "https://api.takanekofc.com/auth/notifications?notificationType=message&offset=0&limit=50&orderType=2&readType=all"
 LAST_ID_FILE = "last_id.txt"
 MAX_SAVED_IDS = 50
-GEMINI_MODEL = "gemini-4-hydrogen"
+
+GEMINI_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
 
 try:
     genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -94,27 +101,49 @@ def get_valid_access_token():
     return token
 
 
-def translate_with_gemini(text):
-    if not text.strip():
-        return ""
+def translate_mail_with_gemini(title, body):
     if not genai_client:
         print("⚠️ 未設定 GEMINI_API_KEY，略過翻譯")
-        return "(未設定 GEMINI_API_KEY)"
-    try:
-        interaction = genai_client.interactions.create(
-            model=GEMINI_MODEL,
-            system_instruction=(
-                "你是專業的日本偶像 Fan Club Mail 翻譯員。"
-                "請將使用者提供的日文內容自然流暢地翻譯成繁體中文，保留原本的語氣與情感。"
-                "只輸出翻譯後的繁體中文結果，不要附加任何解釋、標題或額外文字。"
-            ),
-            input=text,
-            store=False,
-        )
-        return (interaction.output_text or "").strip() or "(翻譯失敗)"
-    except Exception as e:
-        print(f"Gemini 翻譯失敗: {e}")
-        return "(翻譯失敗)"
+        return "(未設定 GEMINI_API_KEY)", "(未設定 GEMINI_API_KEY)"
+
+    prompt = f"{title}\n<<<SPLIT>>>\n{body}"
+    sys_inst = (
+        "你是專業的日本偶像 Fan Club Mail 翻譯員。"
+        "使用者會提供一段以 <<<SPLIT>>> 分隔的「日文標題」與「日文內文」。"
+        "請將兩者自然流暢地翻譯成繁體中文，保留原本的可愛語氣、表情符號與情感。"
+        "請嚴格依照以下格式輸出（必須保留 <<<SPLIT>>> 分隔線，不要附加任何額外解釋或標籤）：\n"
+        "翻譯後的繁體中文標題\n<<<SPLIT>>>\n翻譯後的繁體中文內文"
+    )
+
+    for model_name in GEMINI_MODELS:
+        try:
+            print(f"--> 嘗試使用模型 {model_name} 翻譯...")
+            interaction = genai_client.interactions.create(
+                model=model_name,
+                system_instruction=sys_inst,
+                input=prompt,
+                store=False,
+                timeout=30.0,
+            )
+            out = (interaction.output_text or "").strip()
+            if not out:
+                print(f"⚠️ 模型 {model_name} 回傳空內容，切換下一個備援模型...")
+                continue
+
+            if "<<<SPLIT>>>" in out:
+                t_title, t_body = out.split("<<<SPLIT>>>", 1)
+                print(f"✅ 翻譯成功 (使用模型: {model_name})")
+                return t_title.strip(), t_body.strip()
+            else:
+                lines = out.splitlines()
+                t_title = lines[0].strip() if lines else ""
+                t_body = "\n".join(lines[1:]).strip() if len(lines) > 1 else out
+                print(f"✅ 翻譯成功 (使用模型: {model_name})")
+                return t_title, t_body
+        except Exception as e:
+            print(f"⚠️ 模型 {model_name} 翻譯失敗: {e}")
+
+    return "(翻譯失敗)", "(翻譯失敗)"
 
 
 def download_image(image_rel, bearer_token):
@@ -280,9 +309,7 @@ def check_momona_mail():
         body = "\n\n".join(p for p in body_parts if p)
 
         print(f"--> 處理新信件: ID={notification_id}, 標題={title}")
-        print("--> 呼叫 Gemini 4 翻譯中...")
-        trans_title = translate_with_gemini(title)
-        trans_body = translate_with_gemini(body)
+        trans_title, trans_body = translate_mail_with_gemini(title, body)
 
         msg_parts = [
             "🌸 Momona FC Mail 🌸",

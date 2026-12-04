@@ -4,6 +4,7 @@ import sys
 import requests
 from bs4 import BeautifulSoup
 from google import genai
+from google.genai import types
 
 print("=== [Momona FC Mail - 官方完整列表動態版] ===")
 
@@ -19,15 +20,25 @@ LAST_ID_FILE = "last_id.txt"
 MAX_SAVED_IDS = 50
 
 GEMINI_MODELS = [
-    "gemini-4-hydrogen",
-    "gemini-4-argon",
+    "gemini-4-carbon",
     "gemini-4-neon",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
 ]
 
 try:
-    genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+    genai_client = (
+        genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(
+                timeout=25000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+        if GEMINI_API_KEY
+        else None
+    )
 except Exception as e:
     print(f"Gemini 初始化失敗: {e}")
     genai_client = None
@@ -123,7 +134,7 @@ def translate_mail_with_gemini(title, body):
                 system_instruction=sys_inst,
                 input=prompt,
                 store=False,
-                timeout=30.0,
+                timeout=25.0,
             )
             out = (interaction.output_text or "").strip()
             if not out:

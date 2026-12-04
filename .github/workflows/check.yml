@@ -13,6 +13,7 @@ concurrency:
 jobs:
   run-checker:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
@@ -34,7 +35,7 @@ jobs:
           FC_PASS: ${{ secrets.FC_PASS }}
           FC_AUTH_TOKEN: ${{ secrets.FC_AUTH_TOKEN }}
           FC_REFRESH_TOKEN: ${{ secrets.FC_REFRESH_TOKEN }}
-        run: python fc_forwarder.py
+        run: python -u fc_forwarder.py
 
       - name: Commit & Push changes
         uses: stefanzweifel/git-auto-commit-action@v5

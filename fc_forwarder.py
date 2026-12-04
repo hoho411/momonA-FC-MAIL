@@ -20,11 +20,9 @@ LAST_ID_FILE = "last_id.txt"
 MAX_SAVED_IDS = 50
 
 GEMINI_MODELS = [
-    "gemini-4-carbon",
-    "gemini-4-neon",
     "gemini-4-hydrogen",
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 ]
 
 try:

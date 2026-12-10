@@ -12,10 +12,13 @@ print("=== [Momona FC Mail - 官方完整列表動態版] ===")
 TG_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+FC_USER = os.getenv("FC_USER")
+FC_PASS = os.getenv("FC_PASS")
 FC_REFRESH_TOKEN = os.getenv("FC_REFRESH_TOKEN")
 FC_AUTH_TOKEN = os.getenv("FC_AUTH_TOKEN")
 
 REFRESH_URL = "https://api.takanekofc.com/auth/refresh"
+SIGNIN_URL = "https://api.takanekofc.com/auth/signin"
 LIST_API_URL = "https://api.takanekofc.com/auth/notifications?notificationType=message&offset=0&limit=50&orderType=2&readType=all"
 LAST_ID_FILE = "last_id.txt"
 MAX_SAVED_IDS = 50
@@ -85,27 +88,53 @@ def notify_error(reason):
 
 
 def get_valid_access_token():
+    auth_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": "https://takanekofc.com",
+        "Referer": "https://takanekofc.com/",
+    }
+
     if FC_REFRESH_TOKEN:
         print("--> 正在透過 Refresh Token 換取最新 Access Token...")
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Origin": "https://takanekofc.com",
-            "Referer": "https://takanekofc.com/",
-        }
-        payload = {"refreshToken": FC_REFRESH_TOKEN.strip()}
         try:
-            res = requests.post(REFRESH_URL, json=payload, headers=headers, timeout=15)
+            res = requests.post(
+                REFRESH_URL,
+                json={"refreshToken": FC_REFRESH_TOKEN.strip()},
+                headers=auth_headers,
+                timeout=15,
+            )
             if res.status_code == 200:
-                data = res.json()
-                new_token = data.get("accessToken")
+                new_token = res.json().get("accessToken")
                 if new_token:
                     print("✅ 成功刷新並取得全新 Access Token！")
                     return new_token
             print(f"⚠️ Refresh Token 交換失敗 (狀態碼: {res.status_code})")
         except Exception as e:
             print(f"⚠️ 請求刷新 Token 時出錯: {e}")
+
+    if FC_USER and FC_PASS:
+        print("--> Refresh Token 不可用，改用帳號密碼 (FC_USER/FC_PASS) 自動重新登入...")
+        try:
+            res = requests.post(
+                SIGNIN_URL,
+                json={
+                    "email": FC_USER.strip(),
+                    "password": FC_PASS.strip(),
+                    "isKeepSession": True,
+                },
+                headers=auth_headers,
+                timeout=15,
+            )
+            if res.status_code == 200:
+                new_token = res.json().get("accessToken")
+                if new_token:
+                    print("✅ 帳號密碼自動登入成功，已取得全新 Access Token！")
+                    return new_token
+            print(f"⚠️ 帳號密碼自動登入失敗 (狀態碼: {res.status_code})")
+        except Exception as e:
+            print(f"⚠️ 帳號密碼自動登入時出錯: {e}")
 
     token = FC_AUTH_TOKEN.strip() if FC_AUTH_TOKEN else ""
     if token.startswith("Bearer "):
@@ -254,7 +283,7 @@ def save_sent_ids(sent_ids):
 def check_momona_mail():
     clean_token = get_valid_access_token()
     if not clean_token:
-        notify_error("無法取得任何有效的 FC Token，請檢查 FC_REFRESH_TOKEN 或 FC_AUTH_TOKEN。")
+        notify_error("無法取得任何有效的 FC Token，請檢查 FC_REFRESH_TOKEN 或 FC_USER/FC_PASS。")
         sys.exit(1)
 
     headers = {

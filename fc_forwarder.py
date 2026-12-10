@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import time
 import requests
 from bs4 import BeautifulSoup
 from google import genai
@@ -19,10 +20,12 @@ LIST_API_URL = "https://api.takanekofc.com/auth/notifications?notificationType=m
 LAST_ID_FILE = "last_id.txt"
 MAX_SAVED_IDS = 50
 
-GEMINI_MODELS = [
-    "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+# (model_name, generation_config, retry_sleep_seconds_on_failure, label)
+TRANSLATION_ATTEMPTS = [
+    ("gemini-4-hydrogen", {"thinking_level": "low"}, 3, "gemini-4-hydrogen (第 1 次)"),
+    ("gemini-4-hydrogen", {"thinking_level": "low"}, 0, "gemini-4-hydrogen (第 2 次重試)"),
+    ("gemini-3.5-flash-lite", None, 0, "gemini-3.5-flash-lite"),
+    ("gemini-3.1-flash-lite", None, 0, "gemini-3.1-flash-lite"),
 ]
 
 try:
@@ -30,7 +33,7 @@ try:
         genai.Client(
             api_key=GEMINI_API_KEY,
             http_options=types.HttpOptions(
-                timeout=25000,
+                timeout=45000,
                 retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
@@ -124,33 +127,42 @@ def translate_mail_with_gemini(title, body):
         "翻譯後的繁體中文標題\n<<<SPLIT>>>\n翻譯後的繁體中文內文"
     )
 
-    for model_name in GEMINI_MODELS:
+    for model_name, gen_cfg, retry_sleep, label in TRANSLATION_ATTEMPTS:
         try:
-            print(f"--> 嘗試使用模型 {model_name} 翻譯...")
-            interaction = genai_client.interactions.create(
-                model=model_name,
-                system_instruction=sys_inst,
-                input=prompt,
-                store=False,
-                timeout=25.0,
-            )
+            print(f"--> 嘗試使用模型 {label} 翻譯...")
+            kwargs = {
+                "model": model_name,
+                "system_instruction": sys_inst,
+                "input": prompt,
+                "store": False,
+                "timeout": 45.0,
+            }
+            if gen_cfg is not None:
+                kwargs["generation_config"] = gen_cfg
+
+            interaction = genai_client.interactions.create(**kwargs)
             out = (interaction.output_text or "").strip()
             if not out:
-                print(f"⚠️ 模型 {model_name} 回傳空內容，切換下一個備援模型...")
+                print(f"⚠️ 模型 {label} 回傳空內容，切換下一次嘗試...")
+                if retry_sleep > 0:
+                    time.sleep(retry_sleep)
                 continue
 
             if "<<<SPLIT>>>" in out:
                 t_title, t_body = out.split("<<<SPLIT>>>", 1)
-                print(f"✅ 翻譯成功 (使用模型: {model_name})")
+                print(f"✅ 翻譯成功 (使用模型: {label})")
                 return t_title.strip(), t_body.strip()
             else:
                 lines = out.splitlines()
                 t_title = lines[0].strip() if lines else ""
                 t_body = "\n".join(lines[1:]).strip() if len(lines) > 1 else out
-                print(f"✅ 翻譯成功 (使用模型: {model_name})")
+                print(f"✅ 翻譯成功 (使用模型: {label})")
                 return t_title, t_body
         except Exception as e:
-            print(f"⚠️ 模型 {model_name} 翻譯失敗: {e}")
+            print(f"⚠️ 模型 {label} 翻譯失敗: {e}")
+            if retry_sleep > 0:
+                print(f"--> 等待 {retry_sleep} 秒後重試 {model_name}...")
+                time.sleep(retry_sleep)
 
     return "(翻譯失敗)", "(翻譯失敗)"
 

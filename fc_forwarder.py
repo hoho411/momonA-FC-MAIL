@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timezone, timedelta
 import requests
 from bs4 import BeautifulSoup
 from google import genai
@@ -19,9 +20,11 @@ FC_AUTH_TOKEN = os.getenv("FC_AUTH_TOKEN")
 
 REFRESH_URL = "https://api.takanekofc.com/auth/refresh"
 SIGNIN_URL = "https://api.takanekofc.com/auth/signin"
+OFFICIAL_USERS_URL = "https://api.takanekofc.com/auth/officialUsers"
 LIST_API_URL = "https://api.takanekofc.com/auth/notifications?notificationType=message&offset=0&limit=50&orderType=2&readType=all"
 LAST_ID_FILE = "last_id.txt"
 MAX_SAVED_IDS = 50
+HK_TZ = timezone(timedelta(hours=8))
 
 # (model_name, generation_config, retry_sleep_seconds_on_failure, label)
 TRANSLATION_ATTEMPTS = [
@@ -46,6 +49,32 @@ try:
 except Exception as e:
     print(f"Gemini 初始化失敗: {e}")
     genai_client = None
+
+
+def format_hk_time(raw_val):
+    if raw_val is None or raw_val == "":
+        return ""
+    try:
+        if isinstance(raw_val, (int, float)):
+            ts = float(raw_val)
+            if ts > 1e12:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        s = str(raw_val).strip()
+        if s.isdigit():
+            ts = float(s)
+            if ts > 1e12:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception as e:
+        print(f"⚠️ 日期解析失敗 ({raw_val}): {e}")
+        return str(raw_val)
 
 
 def send_telegram_message(message):
@@ -142,6 +171,18 @@ def get_valid_access_token():
     return token
 
 
+def get_official_users_map(headers):
+    try:
+        res = requests.get(OFFICIAL_USERS_URL, headers=headers, timeout=15)
+        if res.status_code == 200:
+            users = res.json()
+            if isinstance(users, list):
+                return {u.get("officialUserId"): u.get("name", "") for u in users if u.get("officialUserId")}
+    except Exception as e:
+        print(f"⚠️ 取得發送者清單失敗: {e}")
+    return {}
+
+
 def translate_mail_with_gemini(title, body):
     if not genai_client:
         print("⚠️ 未設定 GEMINI_API_KEY，略過翻譯")
@@ -196,13 +237,28 @@ def translate_mail_with_gemini(title, body):
     return "(翻譯失敗)", "(翻譯失敗)"
 
 
+def extract_inline_images(raw_html):
+    if not raw_html:
+        return []
+    soup = BeautifulSoup(raw_html, "html.parser")
+    imgs = []
+    for img in soup.find_all("img"):
+        src = (img.get("src") or "").strip()
+        if src and src not in imgs:
+            imgs.append(src)
+    return imgs
+
+
 def download_image(image_rel, bearer_token):
-    path = image_rel.lstrip('/')
-    candidate_urls = [
-        f"https://api.takanekofc.com/{path}",
-        f"https://takanekofc.com/{path}",
-        f"https://takanekofc.com/api/{path}",
-    ]
+    if image_rel.startswith(("http://", "https://")):
+        candidate_urls = [image_rel]
+    else:
+        path = image_rel.lstrip('/')
+        candidate_urls = [
+            f"https://api.takanekofc.com/{path}",
+            f"https://takanekofc.com/{path}",
+            f"https://takanekofc.com/api/{path}",
+        ]
 
     header_profiles = [
         {
@@ -337,6 +393,7 @@ def check_momona_mail():
         return
 
     print(f"--> 偵測到 {len(pending_items)} 封新信件！")
+    official_users = get_official_users_map(headers)
 
     for item in pending_items:
         reservation_id = item.get("notificationReservationId") or item.get("notificationId")
@@ -345,6 +402,7 @@ def check_momona_mail():
         detail_url = f"https://api.takanekofc.com/auth/notifications/{reservation_id}"
         try:
             detail_res = requests.get(detail_url, headers=headers, timeout=15)
+            print(f"--> 詳情 API 狀態碼 ({reservation_id}): {detail_res.status_code}")
             mail_data = detail_res.json() if detail_res.status_code == 200 else item
         except Exception as e:
             print(f"⚠️ 取得信件詳情失敗 ({reservation_id}): {e}，改用清單資料")
@@ -355,15 +413,28 @@ def check_momona_mail():
             continue
 
         title = mail_data.get("title", item_title)
-        body_parts = [clean_html(mail_data.get(k, "")) for k in ("body01", "body02")]
+        raw_body01 = mail_data.get("body01", "")
+        raw_body02 = mail_data.get("body02", "")
+        body_parts = [clean_html(raw_body01), clean_html(raw_body02)]
         body = "\n\n".join(p for p in body_parts if p)
 
-        print(f"--> 處理新信件: ID={notification_id}, 標題={title}")
+        sender_id = mail_data.get("sendingOfficialUserId") or item.get("sendingOfficialUserId")
+        sender_name = official_users.get(sender_id) or "松本ももな"
+        raw_date = mail_data.get("releaseDate") or item.get("releaseDate") or mail_data.get("createDate") or item.get("createDate")
+        hk_time_str = format_hk_time(raw_date)
+
+        media_debug = {k: mail_data.get(k) for k in ("image01", "image02", "image03", "image04", "videoId") if mail_data.get(k)}
+        print(f"--> 處理新信件: ID={notification_id}, 發送者={sender_name}, 時間={hk_time_str}, 媒體欄位={media_debug}")
+
         trans_title, trans_body = translate_mail_with_gemini(title, body)
 
+        header_lines = [f"#{sender_name}"]
+        if hk_time_str:
+            header_lines.append(f"📅 {hk_time_str}（香港時間）")
+        header_lines.append(f"標題：{title}" + (f" ({trans_title})" if trans_title else ""))
+
         msg_parts = [
-            "🌸 Momona FC Mail 🌸",
-            f"標題：{title}" + (f" ({trans_title})" if trans_title else ""),
+            "\n".join(header_lines),
             "---------------------------",
             "💌 [原文]",
             body,
@@ -371,6 +442,8 @@ def check_momona_mail():
             "✨ [繁中翻譯]",
             trans_body,
         ]
+        if mail_data.get("videoId"):
+            msg_parts.append(f"🎬 影片：https://player.vimeo.com/video/{mail_data.get('videoId')}")
 
         if not send_telegram_message("\n\n".join(msg_parts)):
             print(f"❌ 信件 {notification_id} 發送至 Telegram 失敗，保留狀態待下次重試。")
@@ -381,11 +454,16 @@ def check_momona_mail():
             val = mail_data.get(img_key)
             if val and val not in image_rels:
                 image_rels.append(val)
+        for inline_img in extract_inline_images(raw_body01) + extract_inline_images(raw_body02):
+            if inline_img not in image_rels:
+                image_rels.append(inline_img)
 
+        if not image_rels:
+            print("--> 此信件無任何附圖（image01-04 及內文 img 皆為空）")
         for image_rel in image_rels:
             print(f"--> 發現附圖，下載發送中: {image_rel}")
             img_bytes = download_image(image_rel, clean_token)
-            direct_url = f"https://takanekofc.com/{image_rel.lstrip('/')}"
+            direct_url = image_rel if image_rel.startswith(("http://", "https://")) else f"https://takanekofc.com/{image_rel.lstrip('/')}"
             send_telegram_photo(img_bytes, fallback_url=direct_url)
 
         sent_ids.append(notification_id)

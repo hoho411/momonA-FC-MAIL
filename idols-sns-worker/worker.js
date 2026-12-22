@@ -227,6 +227,13 @@ function buildSourceReplyMarkup(url) {
   };
 }
 
+function buildSourceHtmlLink(url) {
+  const safeUrl = String(url || "").trim();
+  if (!/^https?:\/\//i.test(safeUrl)) return "";
+  const attrUrl = escapeHtml(safeUrl).replace(/"/g, "&quot;");
+  return `<a href="${attrUrl}">🔗 原文連結</a>`;
+}
+
 // 仿照 @TwitterPreviewbot：透過 FxTwitter API 補齊 X 推文的全部原圖與影片
 async function fetchFxTwitterMedia(link) {
   const m = String(link || "").match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/([^/?#]+)\/status\/(\d+)/i);
@@ -364,11 +371,15 @@ async function sendTelegram(env, item, target) {
     mediaItems = rssImages.map((url) => ({ type: "photo", url }));
   }
 
-  // 多圖 / 影片相簿（類似 @TwitterPreviewbot 的 sendMediaGroup 拼貼）
+  // 多圖 / 影片相簿（Telegram sendMediaGroup 不支援 reply_markup，改將連結直接嵌入 caption）
   if (mediaItems.length >= 2) {
-    const groupCaption = fitsCaption ? fullText : headerLines.join("\n");
+    const sourceHtmlLink = fitsCaption ? buildSourceHtmlLink(item.link) : "";
+    const groupCaption = fitsCaption
+      ? (sourceHtmlLink ? `${fullText}\n\n${sourceHtmlLink}` : fullText)
+      : headerLines.join("\n");
     const groupExtra = fitsCaption ? "" : extraText;
-    const mg = await sendTelegramMediaGroup(env, mediaItems, groupCaption, groupExtra, replyMarkup);
+    const groupReplyMarkup = sourceHtmlLink ? undefined : replyMarkup;
+    const mg = await sendTelegramMediaGroup(env, mediaItems, groupCaption, groupExtra, groupReplyMarkup);
     if (mg.ok) return true;
   }
 

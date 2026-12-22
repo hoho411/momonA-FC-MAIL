@@ -88,14 +88,37 @@ function decodeXmlEntities(str) {
     .replace(/&amp;/g, "&");
 }
 
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#39;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, (_, c) => safeFromCodePoint(Number(c)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => safeFromCodePoint(parseInt(h, 16)))
+    .replace(/&amp;/gi, "&");
+}
+
 function stripHtml(html) {
-  // 先解開 CDATA、把常見區塊標籤轉成換行並移除真正的 HTML 標籤，最後才解碼實體（避免吃掉 &lt;3 或 &lt;文字&gt;）
-  const unwrapped = String(html || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
-  const withoutTags = unwrapped
+  // 1) 先解開 CDATA 與外層 XML 實體，還原 RSSHub 放進 <description> 的 HTML 標籤
+  //    （推文原本的 < / > 在雙層編碼下會保持為 &lt; / &gt;）
+  const unescapedXml = decodeXmlEntities(html);
+  // 2) 處理 RSSHub 引用區塊與常見標籤
+  const cleaned = unescapedXml
+    .replace(/<hr[^>]*>\s*<div[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>/gi, "\n\n")
+    .replace(/<hr[^>]*>/gi, "\n")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
+    .replace(/<\/(p|div)>/gi, "\n")
+    .replace(/<small[^>]*>[\s\S]*?<\/small>/gi, "")
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
     .replace(/<[^>]+>/g, "");
-  return decodeXmlEntities(withoutTags)
+  // 3) 最後再解碼內層 HTML 實體（保留推文原本的 <3、>ω<、^>~<^ 與 emoji），不再跑標籤正則
+  return decodeHtmlEntities(cleaned)
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -109,7 +132,7 @@ function extractTag(block, tagName) {
 function extractFirstImage(html) {
   const decoded = decodeXmlEntities(html);
   const m = decoded.match(/<img[^>]+src=["']([^"']+)["']/i);
-  return m ? m[1].trim() : "";
+  return m ? decodeHtmlEntities(m[1].trim()) : "";
 }
 
 function parseRssOrAtom(xml) {

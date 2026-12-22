@@ -65,6 +65,15 @@ function feedKey(target) {
   return `seen:${target.platform}:${target.handle}`;
 }
 
+function safeFromCodePoint(code) {
+  if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return "";
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return "";
+  }
+}
+
 function decodeXmlEntities(str) {
   return String(str || "")
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
@@ -74,16 +83,19 @@ function decodeXmlEntities(str) {
     .replace(/&apos;/g, "'")
     .replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, " ")
-    .replace(/&#(\d+);/g, (_, c) => String.fromCharCode(Number(c)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, c) => safeFromCodePoint(Number(c)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => safeFromCodePoint(parseInt(h, 16)))
     .replace(/&amp;/g, "&");
 }
 
 function stripHtml(html) {
-  return decodeXmlEntities(html)
+  // 先解開 CDATA、把常見區塊標籤轉成換行並移除真正的 HTML 標籤，最後才解碼實體（避免吃掉 &lt;3 或 &lt;文字&gt;）
+  const unwrapped = String(html || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+  const withoutTags = unwrapped
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
+    .replace(/<[^>]+>/g, "");
+  return decodeXmlEntities(withoutTags)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -317,11 +329,10 @@ async function runCheck(env) {
         seen.unshift(item.id);
         pushed += 1;
         sentCount += 1;
+        if (env.STATE_KV) {
+          await env.STATE_KV.put(key, JSON.stringify(seen.slice(0, MAX_SAVED_IDS)));
+        }
       }
-    }
-
-    if (pushed > 0 && env.STATE_KV) {
-      await env.STATE_KV.put(key, JSON.stringify(seen.slice(0, MAX_SAVED_IDS)));
     }
 
     results.push({
@@ -432,12 +443,17 @@ async function sendTelegramStory(env, story) {
   }
 
   // 最後保底只送文字通知
-  const r = await fetch(`${apiBase}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text: caption, parse_mode: "HTML", disable_web_page_preview: true }),
-  });
-  return r.ok;
+  try {
+    const r = await fetch(`${apiBase}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text: caption, parse_mode: "HTML", disable_web_page_preview: true }),
+    });
+    return r.ok;
+  } catch (err) {
+    logEvent("tg_story_text_error", { error: String(err) });
+    return false;
+  }
 }
 
 async function runStoriesCheck(env, seedOnly = false) {
@@ -460,14 +476,20 @@ async function runStoriesCheck(env, seedOnly = false) {
     if (!res.ok) {
       const errText = await res.text();
       const summary = { checkedAt: new Date().toISOString(), ok: false, status: res.status, error: errText.slice(0, 300) };
-      if (env.STATE_KV) await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
+      if (env.STATE_KV) {
+        await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
+        await env.STATE_KV.put(STORIES_LAST_RUN_KV_KEY, String(Date.now()));
+      }
       return summary;
     }
     stories = await res.json();
     if (!Array.isArray(stories)) stories = [];
   } catch (err) {
     const summary = { checkedAt: new Date().toISOString(), ok: false, error: String(err) };
-    if (env.STATE_KV) await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
+    if (env.STATE_KV) {
+      await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
+      await env.STATE_KV.put(STORIES_LAST_RUN_KV_KEY, String(Date.now()));
+    }
     return summary;
   }
 
@@ -610,8 +632,16 @@ async function sendLongTelegramText(env, text) {
   let current = "";
   for (const line of text.split(/(?<=\n)/)) {
     if (current.length + line.length > 3900) {
-      if (current) chunks.push(current.trimEnd());
-      current = line.slice(0, 3900);
+      if (current) {
+        chunks.push(current.trimEnd());
+        current = "";
+      }
+      let rest = line;
+      while (rest.length > 3900) {
+        chunks.push(rest.slice(0, 3900));
+        rest = rest.slice(3900);
+      }
+      current = rest;
     } else {
       current += line;
     }
@@ -620,24 +650,29 @@ async function sendLongTelegramText(env, text) {
 
   let allOk = true;
   for (const chunk of chunks) {
-    let r = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: env.TG_CHAT_ID,
-        text: chunk,
-        parse_mode: "HTML",
-        disable_web_page_preview: true,
-      }),
-    });
-    if (!r.ok && r.status === 400) {
-      r = await fetch(url, {
+    try {
+      let r = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text: chunk, disable_web_page_preview: true }),
+        body: JSON.stringify({
+          chat_id: env.TG_CHAT_ID,
+          text: chunk,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        }),
       });
+      if (!r.ok && r.status === 400) {
+        r = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text: chunk, disable_web_page_preview: true }),
+        });
+      }
+      if (!r.ok) allOk = false;
+    } catch (err) {
+      logEvent("telegram_long_text_error", { error: String(err) });
+      allOk = false;
     }
-    if (!r.ok) allOk = false;
   }
   return allOk;
 }

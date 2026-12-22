@@ -53,16 +53,25 @@ function formatHkTime(rawVal) {
   }
 }
 
+function safeFromCodePoint(code) {
+  if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return "";
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return "";
+  }
+}
+
 function decodeHtmlEntities(text) {
   return text
     .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    .replace(/&#(\d+);/g, (_, code) => safeFromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => safeFromCodePoint(parseInt(hex, 16)))
+    .replace(/&amp;/gi, "&");
 }
 
 function cleanHtml(rawHtml) {
@@ -361,7 +370,7 @@ async function downloadImage(imageRel, bearerToken) {
   for (const targetUrl of candidates) {
     for (const headers of profiles) {
       try {
-        const res = await fetch(targetUrl, { headers });
+        const res = await fetch(targetUrl, { headers, signal: AbortSignal.timeout(15000) });
         if (res.ok) {
           const buf = await res.arrayBuffer();
           if (buf.byteLength > 500) return buf;

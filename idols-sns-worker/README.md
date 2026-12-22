@@ -2,13 +2,13 @@
 
 追蹤指定成員的 **X / Instagram / TikTok** 新動態，並推送至與 Momona FC Mail 相同的 Telegram 對話。
 
-## 已核對追蹤名單（4 位成員 × 3 平台 = 12 個 Feed）
+## 已核對追蹤名單（4 位成員，共 13 個 Feed）
 
 | 成員 | 團體 | X | Instagram | TikTok |
 | :--- | :--- | :--- | :--- | :--- |
 | 綾瀬 ことり | Rain Tree | `@ayase_kotori_` | `@ayase_kotori_` | `@chimakotori` |
 | 遠藤 莉乃 | Rain Tree | `@endo_rino_` | `@endo_rino` | `@endo_rino` |
-| 鈴野 みお | Rain Tree | `@suzuno_mio` | `@suzuno_mio` | `@raintree_mio_0129` |
+| 鈴野 みお | Rain Tree | `@suzuno_mio` | `@suzuno_mio` | `@raintree_mio_0129`、`@jimannoanetati` |
 | 松本ももな | 高嶺のなでしこ | `@momonamatsumoto` | `@momona.1012` | `@momona.1012` |
 
 ## 必要設定
@@ -29,5 +29,5 @@
 只需在 Cloudflare 建立一條臨時 **Edit Cloudflare Workers** API Token，就可以直接建立 KV、部署 `idols-sns-bot` 並綁定 Cron（預設每 10 分鐘檢查一次 `*/10 * * * *`）。
 
 部署後可開啟：
-- `/status`：查看 12 個 Feed 各自是否正常抓到資料、失敗原因與最後檢查時間。
+- `/status`：查看所有 Feed 各自是否正常抓到資料、失敗原因與最後檢查時間。
 - `/run`：手動立即執行一次巡檢。

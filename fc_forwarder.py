@@ -412,11 +412,21 @@ def check_momona_mail():
         if notification_id in sent_ids:
             continue
 
-        title = mail_data.get("title", item_title)
+        raw_title = (mail_data.get("title") or item.get("title") or "").strip()
+        title = raw_title or "無標題"
         raw_body01 = mail_data.get("body01", "")
         raw_body02 = mail_data.get("body02", "")
         body_parts = [clean_html(raw_body01), clean_html(raw_body02)]
         body = "\n\n".join(p for p in body_parts if p)
+
+        image_rels = []
+        for img_key in ("image01", "image02", "image03", "image04"):
+            val = mail_data.get(img_key)
+            if val and val not in image_rels:
+                image_rels.append(val)
+        for inline_img in extract_inline_images(raw_body01) + extract_inline_images(raw_body02):
+            if inline_img not in image_rels:
+                image_rels.append(inline_img)
 
         sender_id = mail_data.get("sendingOfficialUserId") or item.get("sendingOfficialUserId")
         sender_name = official_users.get(sender_id) or "松本ももな"
@@ -425,6 +435,16 @@ def check_momona_mail():
 
         media_debug = {k: mail_data.get(k) for k in ("image01", "image02", "image03", "image04", "videoId") if mail_data.get(k)}
         print(f"--> 處理新信件: ID={notification_id}, 發送者={sender_name}, 時間={hk_time_str}, 媒體欄位={media_debug}")
+
+        if not raw_title and not body and not image_rels and not mail_data.get("videoId"):
+            print(f"⚠️ 信件 {notification_id} 標題、內文及媒體皆為空，保留狀態不寫入 last_id.txt，待下次重試。")
+            notify_error(
+                f"偵測到新 FC Mail 內容為空（{hk_time_str or notification_id}）。\n"
+                "可能係 FaveConnect 需要重新同意「共通特約」條款。\n"
+                "請登入 https://takanekofc.com 按「利用する」同意後，下次執行會自動補發。\n"
+                f"（ID: {notification_id}，已保留未標記已讀）"
+            )
+            return
 
         trans_title, trans_body = translate_mail_with_gemini(title, body)
 
@@ -448,15 +468,6 @@ def check_momona_mail():
         if not send_telegram_message("\n\n".join(msg_parts)):
             print(f"❌ 信件 {notification_id} 發送至 Telegram 失敗，保留狀態待下次重試。")
             sys.exit(1)
-
-        image_rels = []
-        for img_key in ("image01", "image02", "image03", "image04"):
-            val = mail_data.get(img_key)
-            if val and val not in image_rels:
-                image_rels.append(val)
-        for inline_img in extract_inline_images(raw_body01) + extract_inline_images(raw_body02):
-            if inline_img not in image_rels:
-                image_rels.append(inline_img)
 
         if not image_rels:
             print("--> 此信件無任何附圖（image01-04 及內文 img 皆為空）")

@@ -511,15 +511,46 @@ async function checkMomonaMail(env) {
     const notificationId = mailData.notificationId || reservationId;
     if (sentIds.includes(notificationId)) continue;
 
-    const title = mailData.title || itemTitle;
+    const rawTitle = String(mailData.title || item.title || "").trim();
+    const title = rawTitle || "無標題";
     const rawBody01 = mailData.body01 || "";
     const rawBody02 = mailData.body02 || "";
     const body = [cleanHtml(rawBody01), cleanHtml(rawBody02)].filter(Boolean).join("\n\n");
+
+    const imageRels = [];
+    for (const key of ["image01", "image02", "image03", "image04"]) {
+      const val = mailData[key];
+      if (val && !imageRels.includes(val)) imageRels.push(val);
+    }
+    for (const inlineImg of [...extractInlineImages(rawBody01), ...extractInlineImages(rawBody02)]) {
+      if (!imageRels.includes(inlineImg)) imageRels.push(inlineImg);
+    }
 
     const senderId = mailData.sendingOfficialUserId || item.sendingOfficialUserId;
     const senderName = officialUsers[senderId] || "松本ももな";
     const rawDate = mailData.releaseDate || item.releaseDate || mailData.createDate || item.createDate;
     const hkTimeStr = formatHkTime(rawDate);
+
+    if (!rawTitle && !body && !imageRels.length && !mailData.videoId) {
+      logEvent("empty_mail_tos_suspected", { notificationId, hkTimeStr });
+      const alertKey = "empty_mail_alerted_at";
+      const lastAlertRaw = env.STATE_KV ? await env.STATE_KV.get(alertKey) : null;
+      const lastAlertAt = lastAlertRaw ? Number(lastAlertRaw) : 0;
+      const sixHoursMs = 6 * 60 * 60 * 1000;
+      if (!lastAlertAt || Date.now() - lastAlertAt > sixHoursMs) {
+        await notifyError(
+          env,
+          `偵測到新 FC Mail 內容為空（${hkTimeStr || notificationId}）。\n` +
+            "可能係 FaveConnect 需要重新同意「共通特約」條款。\n" +
+            "請登入 https://takanekofc.com 按「利用する」同意後，下次執行會自動補發。\n" +
+            `（ID: ${notificationId}，已保留未標記已讀）`,
+        );
+        if (env.STATE_KV) {
+          await env.STATE_KV.put(alertKey, String(Date.now()));
+        }
+      }
+      return { ok: false, step: "empty_content_tos_required", notificationId };
+    }
 
     const [transTitle, transBody] = await translateMailWithGemini(env, title, body);
 
@@ -546,21 +577,16 @@ async function checkMomonaMail(env) {
       return { ok: false, step: "telegram_send", notificationId };
     }
 
-    const imageRels = [];
-    for (const key of ["image01", "image02", "image03", "image04"]) {
-      const val = mailData[key];
-      if (val && !imageRels.includes(val)) imageRels.push(val);
-    }
-    for (const inlineImg of [...extractInlineImages(rawBody01), ...extractInlineImages(rawBody02)]) {
-      if (!imageRels.includes(inlineImg)) imageRels.push(inlineImg);
-    }
-
     for (const imageRel of imageRels) {
       const imgBuffer = await downloadImage(imageRel, token);
       const directUrl = imageRel.startsWith("http://") || imageRel.startsWith("https://")
         ? imageRel
         : `https://takanekofc.com/${imageRel.replace(/^\/+/, "")}`;
       await sendTelegramPhoto(env, imgBuffer, directUrl);
+    }
+
+    if (env.STATE_KV) {
+      await env.STATE_KV.delete("empty_mail_alerted_at");
     }
 
     sentIds.push(notificationId);

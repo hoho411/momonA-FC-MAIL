@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "idols-sns-bot",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-20",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "triggers": {
+    "crons": [
+      "*/10 * * * *"
+    ]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "STATE_KV",
+      "id": "a29f4fd036e546979001e5e7f27b1900"
+    }
+  ],
+  "vars": {
+    "RSSHUB_BASE_URLS": "https://rsshub.ktachibana.party,https://rsshub.rssforever.com"
+  }
+}

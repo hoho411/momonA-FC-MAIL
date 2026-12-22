@@ -129,10 +129,19 @@ function extractTag(block, tagName) {
   return m ? m[1] : "";
 }
 
-function extractFirstImage(html) {
+function extractAllImages(html) {
   const decoded = decodeXmlEntities(html);
-  const m = decoded.match(/<img[^>]+src=["']([^"']+)["']/i);
-  return m ? decodeHtmlEntities(m[1].trim()) : "";
+  const imgs = [];
+  const re = /<img[^>]+src=["']([^"']+)["']/gi;
+  let m;
+  while ((m = re.exec(decoded)) !== null) {
+    const src = decodeHtmlEntities(m[1].trim());
+    if (src && !imgs.includes(src)) {
+      imgs.push(src);
+    }
+    if (imgs.length >= 10) break;
+  }
+  return imgs;
 }
 
 function parseRssOrAtom(xml) {
@@ -147,9 +156,9 @@ function parseRssOrAtom(xml) {
     const rawDesc = extractTag(block, "description");
     const desc = stripHtml(rawDesc);
     const pubDate = stripHtml(extractTag(block, "pubDate"));
-    const image = extractFirstImage(rawDesc);
+    const images = extractAllImages(rawDesc);
     const id = guid || link || title;
-    if (id) items.push({ id, title, desc, link, pubDate, image });
+    if (id) items.push({ id, title, desc, link, pubDate, images, image: images[0] || "" });
   }
   if (items.length > 0) return items;
 
@@ -163,9 +172,9 @@ function parseRssOrAtom(xml) {
     const rawContent = extractTag(block, "content") || extractTag(block, "summary");
     const desc = stripHtml(rawContent);
     const pubDate = stripHtml(extractTag(block, "published") || extractTag(block, "updated"));
-    const image = extractFirstImage(rawContent);
+    const images = extractAllImages(rawContent);
     const id = idTag || link || title;
-    if (id) items.push({ id, title, desc, link, pubDate, image });
+    if (id) items.push({ id, title, desc, link, pubDate, images, image: images[0] || "" });
   }
   return items;
 }
@@ -210,9 +219,103 @@ function escapeHtml(str) {
     .replace(/>/g, "&gt;");
 }
 
-function formatSourceLink(url) {
-  const safeUrl = String(url || "").trim().replace(/"/g, "&quot;");
-  return safeUrl ? `<a href="${safeUrl}">🔗 Source Link</a>` : "";
+function buildSourceReplyMarkup(url) {
+  const safeUrl = String(url || "").trim();
+  if (!/^https?:\/\//i.test(safeUrl)) return undefined;
+  return {
+    inline_keyboard: [[{ text: "🔗 Source Link", url: safeUrl }]],
+  };
+}
+
+// 仿照 @TwitterPreviewbot：透過 FxTwitter API 補齊 X 推文的全部原圖與影片
+async function fetchFxTwitterMedia(link) {
+  const m = String(link || "").match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/([^/?#]+)\/status\/(\d+)/i);
+  if (!m) return null;
+  const [, screenName, statusId] = m;
+  try {
+    const res = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(screenName)}/status/${statusId}`, {
+      headers: { "User-Agent": "IdolsSNSBot/1.0" },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const media = data?.tweet?.media;
+    if (!media) return null;
+    const items = [];
+    for (const p of media.photos || []) {
+      if (p?.url) items.push({ type: "photo", url: p.url });
+    }
+    for (const v of media.videos || []) {
+      if (v?.url) items.push({ type: "video", url: v.url });
+    }
+    return items.length ? items.slice(0, 10) : null;
+  } catch (err) {
+    logEvent("fxtwitter_fetch_error", { link, error: String(err) });
+    return null;
+  }
+}
+
+async function sendSourceButtonReply(env, replyMarkup, replyToMessageId, text = "🔗 Source Link") {
+  if (!replyMarkup) return true;
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+  const payload = {
+    chat_id: env.TG_CHAT_ID,
+    text,
+    reply_markup: replyMarkup,
+    disable_web_page_preview: true,
+  };
+  if (replyToMessageId) {
+    payload.reply_parameters = { message_id: replyToMessageId };
+  }
+  try {
+    const r = await fetch(`${apiBase}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return r.ok;
+  } catch (err) {
+    logEvent("telegram_button_reply_error", { error: String(err) });
+    return false;
+  }
+}
+
+async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, replyMarkup) {
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+  const media = mediaItems.slice(0, 10).map((m, idx) => {
+    const entry = {
+      type: m.type === "video" ? "video" : "photo",
+      media: m.url,
+    };
+    if (idx === 0 && caption) {
+      entry.caption = caption;
+      entry.parse_mode = "HTML";
+    }
+    return entry;
+  });
+
+  try {
+    const r = await fetch(`${apiBase}/sendMediaGroup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, media }),
+    });
+    if (!r.ok) {
+      logEvent("telegram_mediagroup_failed", { status: r.status });
+      return { ok: false, firstMessageId: null };
+    }
+    const data = await r.json().catch(() => null);
+    const firstMessageId = data?.result?.[0]?.message_id || null;
+    if (extraText) {
+      await sendLongTelegramText(env, extraText, replyMarkup, firstMessageId);
+    } else if (replyMarkup) {
+      await sendSourceButtonReply(env, replyMarkup, firstMessageId, "👆 原文連結");
+    }
+    return { ok: true, firstMessageId };
+  } catch (err) {
+    logEvent("telegram_mediagroup_error", { error: String(err) });
+    return { ok: false, firstMessageId: null };
+  }
 }
 
 async function sendTelegram(env, item, target) {
@@ -235,41 +338,73 @@ async function sendTelegram(env, item, target) {
   const parts = [headerLines.join("\n")];
   if (rawBody) parts.push("---------------------------\n💌 [原文]\n" + escapeHtml(rawBody));
   if (zhBody) parts.push("---------------------------\n✨ [繁中翻譯]\n" + escapeHtml(zhBody));
-  if (item.link) parts.push(formatSourceLink(item.link));
 
   const fullText = parts.join("\n\n");
+  const extraText = parts.slice(1).join("\n\n");
+  const replyMarkup = buildSourceReplyMarkup(item.link);
   const visibleLen =
     headerLines.join("\n").length +
     (rawBody ? rawBody.length + 45 : 0) +
-    (zhBody ? zhBody.length + 45 : 0) +
-    (item.link ? 20 : 0);
+    (zhBody ? zhBody.length + 45 : 0);
   const fitsCaption = visibleLen <= 980;
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
-  if (item.image) {
+
+  // 優先使用 FxTwitter API 補齊 X 推文的所有原圖／影片；失敗則回退 RSSHub 抓到的所有圖片
+  let mediaItems = [];
+  if (target.platform === "x" && item.link) {
+    const fxMedia = await fetchFxTwitterMedia(item.link);
+    if (fxMedia && fxMedia.length) {
+      mediaItems = fxMedia;
+    }
+  }
+  if (!mediaItems.length) {
+    const rssImages = Array.isArray(item.images) && item.images.length
+      ? item.images
+      : (item.image ? [item.image] : []);
+    mediaItems = rssImages.map((url) => ({ type: "photo", url }));
+  }
+
+  // 多圖 / 影片相簿（類似 @TwitterPreviewbot 的 sendMediaGroup 拼貼）
+  if (mediaItems.length >= 2) {
+    const groupCaption = fitsCaption ? fullText : headerLines.join("\n");
+    const groupExtra = fitsCaption ? "" : extraText;
+    const mg = await sendTelegramMediaGroup(env, mediaItems, groupCaption, groupExtra, replyMarkup);
+    if (mg.ok) return true;
+  }
+
+  // 單一媒體（圖片或影片）：直接把 Source Link 獨立按鈕掛在下方
+  if (mediaItems.length >= 1) {
+    const first = mediaItems[0];
+    const isVideo = first.type === "video";
+    const endpoint = isVideo ? "sendVideo" : "sendPhoto";
     try {
-      const r = await fetch(`${apiBase}/sendPhoto`, {
+      const payload = {
+        chat_id: env.TG_CHAT_ID,
+        [isVideo ? "video" : "photo"]: first.url,
+        caption: fitsCaption ? fullText : headerLines.join("\n"),
+        parse_mode: "HTML",
+      };
+      if (fitsCaption && replyMarkup) {
+        payload.reply_markup = replyMarkup;
+      }
+      const r = await fetch(`${apiBase}/${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: env.TG_CHAT_ID,
-          photo: item.image,
-          caption: fitsCaption ? fullText : headerLines.join("\n"),
-          parse_mode: "HTML",
-        }),
+        body: JSON.stringify(payload),
       });
       if (r.ok) {
         if (!fitsCaption) {
-          return await sendLongTelegramText(env, parts.slice(1).join("\n\n"));
+          return await sendLongTelegramText(env, extraText, replyMarkup);
         }
         return true;
       }
-      logEvent("telegram_photo_fallback_to_text", { status: r.status });
+      logEvent("telegram_media_fallback_to_text", { status: r.status, type: first.type });
     } catch (err) {
-      logEvent("telegram_photo_error", { error: String(err) });
+      logEvent("telegram_media_error", { error: String(err), type: first.type });
     }
   }
 
-  return await sendLongTelegramText(env, fullText);
+  return await sendLongTelegramText(env, fullText, replyMarkup);
 }
 
 async function runCheck(env) {
@@ -413,10 +548,8 @@ async function sendTelegramStory(env, story) {
     lines.push("---------------------------");
     lines.push("✨ [繁中翻譯]\n" + escapeHtml(storyZh.slice(0, 350)));
   }
-  if (story.story_permalink) {
-    lines.push(formatSourceLink(story.story_permalink));
-  }
   const caption = lines.join("\n");
+  const replyMarkup = buildSourceReplyMarkup(story.story_permalink);
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
 
   if (mediaUrl) {
@@ -432,6 +565,7 @@ async function sendTelegramStory(env, story) {
         form.append("chat_id", env.TG_CHAT_ID);
         form.append("caption", caption);
         form.append("parse_mode", "HTML");
+        if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
         if (isVideo) {
           form.append("video", new Blob([buf], { type: "video/mp4" }), `story_${story.id}.mp4`);
           const r = await fetch(`${apiBase}/sendVideo`, { method: "POST", body: form });
@@ -454,6 +588,7 @@ async function sendTelegramStory(env, story) {
       const payload = isVideo
         ? { chat_id: env.TG_CHAT_ID, video: mediaUrl, caption, parse_mode: "HTML" }
         : { chat_id: env.TG_CHAT_ID, photo: mediaUrl, caption, parse_mode: "HTML" };
+      if (replyMarkup) payload.reply_markup = replyMarkup;
       const r = await fetch(`${apiBase}/${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -467,10 +602,12 @@ async function sendTelegramStory(env, story) {
 
   // 最後保底只送文字通知
   try {
+    const payload = { chat_id: env.TG_CHAT_ID, text: caption, parse_mode: "HTML", disable_web_page_preview: true };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
     const r = await fetch(`${apiBase}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text: caption, parse_mode: "HTML", disable_web_page_preview: true }),
+      body: JSON.stringify(payload),
     });
     return r.ok;
   } catch (err) {
@@ -649,7 +786,7 @@ async function translateToZhTW(env, jpText) {
   return "";
 }
 
-async function sendLongTelegramText(env, text) {
+async function sendLongTelegramText(env, text, replyMarkup, replyToMessageId) {
   const url = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`;
   const chunks = [];
   let current = "";
@@ -672,23 +809,33 @@ async function sendLongTelegramText(env, text) {
   if (current.trim()) chunks.push(current.trimEnd());
 
   let allOk = true;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const isFirst = i === 0;
+    const isLast = i === chunks.length - 1;
     try {
+      const htmlPayload = {
+        chat_id: env.TG_CHAT_ID,
+        text: chunk,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      };
+      if (isFirst && replyToMessageId) htmlPayload.reply_parameters = { message_id: replyToMessageId };
+      if (isLast && replyMarkup) htmlPayload.reply_markup = replyMarkup;
+
       let r = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: env.TG_CHAT_ID,
-          text: chunk,
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-        }),
+        body: JSON.stringify(htmlPayload),
       });
       if (!r.ok && r.status === 400) {
+        const plainPayload = { chat_id: env.TG_CHAT_ID, text: chunk, disable_web_page_preview: true };
+        if (isFirst && replyToMessageId) plainPayload.reply_parameters = { message_id: replyToMessageId };
+        if (isLast && replyMarkup) plainPayload.reply_markup = replyMarkup;
         r = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text: chunk, disable_web_page_preview: true }),
+          body: JSON.stringify(plainPayload),
         });
       }
       if (!r.ok) allOk = false;
@@ -710,7 +857,19 @@ async function sendTelegramIgPost(env, post) {
   const captionText = typeof post.caption === "string" ? post.caption.trim() : (post.caption?.text || "").trim();
   const zhText = captionText ? await translateToZhTW(env, captionText) : "";
   const postUrl = post.post_url || (post.code ? `https://www.instagram.com/p/${post.code}/` : "");
-  const imgUrl = post.image_url || post.carousel_media?.[0]?.image_versions2?.candidates?.[0]?.url || "";
+
+  // 支援 IG 多圖輪播 (carousel_media)
+  const imgUrls = [];
+  if (Array.isArray(post.carousel_media)) {
+    for (const c of post.carousel_media) {
+      const u = c?.image_versions2?.candidates?.[0]?.url;
+      if (u && !imgUrls.includes(u)) imgUrls.push(u);
+      if (imgUrls.length >= 10) break;
+    }
+  }
+  if (!imgUrls.length && post.image_url) {
+    imgUrls.push(post.image_url);
+  }
 
   const headerLines = [
     escapeHtml(`📸 #${info.tag} | Instagram 新貼文`),
@@ -725,18 +884,31 @@ async function sendTelegramIgPost(env, post) {
   if (zhText) {
     parts.push("---------------------------\n✨ [繁中翻譯]\n" + escapeHtml(zhText));
   }
-  if (postUrl) parts.push(formatSourceLink(postUrl));
 
   const fullText = parts.join("\n\n");
+  const extraText = parts.slice(1).join("\n\n");
+  const replyMarkup = buildSourceReplyMarkup(postUrl);
   const visibleLen =
     headerLines.join("\n").length +
     (captionText ? captionText.length + 45 : 0) +
-    (zhText ? zhText.length + 45 : 0) +
-    (postUrl ? 20 : 0);
+    (zhText ? zhText.length + 45 : 0);
   const fitsCaption = visibleLen <= 980;
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
   let photoSent = false;
 
+  if (imgUrls.length >= 2) {
+    const mediaItems = imgUrls.map((url) => ({ type: "photo", url }));
+    const mg = await sendTelegramMediaGroup(
+      env,
+      mediaItems,
+      fitsCaption ? fullText : headerLines.join("\n"),
+      fitsCaption ? "" : extraText,
+      replyMarkup,
+    );
+    if (mg.ok) return true;
+  }
+
+  const imgUrl = imgUrls[0] || "";
   if (imgUrl) {
     const captionForPhoto = fitsCaption ? fullText : headerLines.join("\n");
     try {
@@ -750,6 +922,7 @@ async function sendTelegramIgPost(env, post) {
         form.append("chat_id", env.TG_CHAT_ID);
         form.append("caption", captionForPhoto);
         form.append("parse_mode", "HTML");
+        if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
         form.append("photo", new Blob([buf], { type: "image/jpeg" }), `post_${post.code || "ig"}.jpg`);
         const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
         if (r.ok) photoSent = true;
@@ -760,15 +933,17 @@ async function sendTelegramIgPost(env, post) {
 
     if (!photoSent) {
       try {
+        const payload = {
+          chat_id: env.TG_CHAT_ID,
+          photo: imgUrl,
+          caption: captionForPhoto,
+          parse_mode: "HTML",
+        };
+        if (fitsCaption && replyMarkup) payload.reply_markup = replyMarkup;
         const r = await fetch(`${apiBase}/sendPhoto`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            chat_id: env.TG_CHAT_ID,
-            photo: imgUrl,
-            caption: captionForPhoto,
-            parse_mode: "HTML",
-          }),
+          body: JSON.stringify(payload),
         });
         if (r.ok) photoSent = true;
       } catch (err) {
@@ -779,9 +954,9 @@ async function sendTelegramIgPost(env, post) {
 
   if (photoSent && fitsCaption) return true;
   if (photoSent && !fitsCaption) {
-    return await sendLongTelegramText(env, parts.slice(1).join("\n\n"));
+    return await sendLongTelegramText(env, extraText, replyMarkup);
   }
-  return await sendLongTelegramText(env, fullText);
+  return await sendLongTelegramText(env, fullText, replyMarkup);
 }
 
 async function runIgPostsCheck(env, seedOnly = false) {

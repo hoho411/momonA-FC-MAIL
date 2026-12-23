@@ -10,11 +10,18 @@ const APIFY_POST_ACTOR = "sones~instagram-posts-scraper-lowcost";
 const IG_POSTS_STATUS_KV_KEY = "last_ig_posts_status";
 const IG_POSTS_SEEN_KV_KEY = "seen_ig_posts";
 const IG_POSTS_LAST_RUN_KV_KEY = "last_ig_posts_run_ms";
-const IG_POSTS_INTERVAL_MS = 6 * 60 * 60 * 1000; // IG 貼文獨立每 6 小時一次（合計約 $4.37/月）
+const IG_POSTS_INTERVAL_MS = 6 * 60 * 60 * 1000; // IG 貼文獨立每 6 小時一次（合計約 $4.89/月）
 const MAX_SAVED_IG_POST_IDS = 120;
 
 const IG_STORY_USERS = {
   "momona.1012": { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな" },
+};
+
+const IG_POST_USERS = {
+  "momona.1012": { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな" },
+  ayase_kotori_: { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり" },
+  endo_rino: { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃" },
+  suzuno_mio: { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお" },
 };
 
 const PLATFORM_META = {
@@ -24,10 +31,15 @@ const PLATFORM_META = {
 };
 
 const TARGETS = [
-  // 高嶺のなでしこ（Rain Tree 成員已獨立搬至 raintree-sns-bot）
+  // 高嶺のなでしこ
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "x", handle: "momonamatsumoto" },
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "instagram", handle: "momona.1012" },
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "tiktok", handle: "momona.1012" },
+
+  // Rain Tree 兼推成員（只加 X + IG Posts，Stories 同 TikTok 留返 raintree-sns-bot）
+  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "x", handle: "ayase_kotori_" },
+  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "x", handle: "endo_rino_" },
+  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "x", handle: "suzuno_mio" },
 ];
 
 const EVENT_LOGS_KV_KEY = "event_logs";
@@ -1056,7 +1068,7 @@ async function sendTelegramIgPost(env, post) {
   if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return false;
 
   const username = String(post.scraped_username || post.user?.username || "").toLowerCase();
-  const info = IG_STORY_USERS[username] || { group: "IG", name: username, tag: username };
+  const info = IG_POST_USERS[username] || IG_STORY_USERS[username] || { group: "IG", name: username, tag: username };
   const takenTs = post.taken_at;
   const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
   const captionText = typeof post.caption === "string" ? post.caption.trim() : (post.caption?.text || "").trim();
@@ -1180,7 +1192,7 @@ async function runIgPostsCheck(env, seedOnly = false) {
     return { ok: false, error: "缺少 APIFY_TOKEN Secret" };
   }
 
-  const usernames = Object.keys(IG_STORY_USERS);
+  const usernames = Object.keys(IG_POST_USERS);
   let posts = [];
   try {
     const res = await fetch(
@@ -1247,7 +1259,7 @@ async function runIgPostsCheck(env, seedOnly = false) {
         seen.push(pid);
         pushed += 1;
         const username = String(p.scraped_username || p.user?.username || "").toLowerCase();
-        const info = IG_STORY_USERS[username] || { name: username };
+        const info = IG_POST_USERS[username] || IG_STORY_USERS[username] || { name: username };
         logEvent("tg_pushed", {
           name: info.name,
           platform: "ig_post",
@@ -1332,6 +1344,7 @@ export default {
       service: "idols-sns-bot",
       targetsCount: TARGETS.length,
       igStoryUsers: Object.keys(IG_STORY_USERS),
+      igPostUsers: Object.keys(IG_POST_USERS),
       endpoints: ["/status", "/logs", "/logs?level=error", "/run", "/stories", "/ig-posts"],
     });
   },

@@ -4,11 +4,13 @@ const STATUS_KV_KEY = "last_status";
 const STORIES_STATUS_KV_KEY = "last_stories_status";
 const STORIES_SEEN_KV_KEY = "seen_ig_stories";
 const STORIES_LAST_RUN_KV_KEY = "last_stories_run_ms";
-const STORIES_INTERVAL_MS = 9 * 60 * 60 * 1000; // 每 9 小時一次（方案 1：約 $3.93/月，與 idols-sns-bot 合計約 $4.43/月）
+const STORIES_INTERVAL_MS = 12 * 60 * 60 * 1000; // IG Stories 每 12 小時一次（與 idols-sns-bot 一致）
 const APIFY_STORY_ACTOR = "data-slayer~instagram-stories-scraper";
 const APIFY_POST_ACTOR = "sones~instagram-posts-scraper-lowcost";
 const IG_POSTS_STATUS_KV_KEY = "last_ig_posts_status";
 const IG_POSTS_SEEN_KV_KEY = "seen_ig_posts";
+const IG_POSTS_LAST_RUN_KV_KEY = "last_ig_posts_run_ms";
+const IG_POSTS_INTERVAL_MS = 6 * 60 * 60 * 1000; // IG 貼文獨立每 6 小時一次（合計約 $4.37/月）
 const MAX_SAVED_IG_POST_IDS = 120;
 
 const BATCH_SIZE = 12;
@@ -1093,14 +1095,20 @@ async function runIgPostsCheck(env, seedOnly = false) {
     if (!res.ok) {
       const errText = await res.text();
       const summary = { checkedAt: new Date().toISOString(), ok: false, status: res.status, error: errText.slice(0, 300) };
-      if (env.STATE_KV) await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+      if (env.STATE_KV) {
+        await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+        await env.STATE_KV.put(IG_POSTS_LAST_RUN_KV_KEY, String(Date.now()));
+      }
       return summary;
     }
     posts = await res.json();
     if (!Array.isArray(posts)) posts = [];
   } catch (err) {
     const summary = { checkedAt: new Date().toISOString(), ok: false, error: String(err) };
-    if (env.STATE_KV) await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+    if (env.STATE_KV) {
+      await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+      await env.STATE_KV.put(IG_POSTS_LAST_RUN_KV_KEY, String(Date.now()));
+    }
     return summary;
   }
 
@@ -1152,7 +1160,10 @@ async function runIgPostsCheck(env, seedOnly = false) {
     pushed,
     usernames,
   };
-  if (env.STATE_KV) await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+    await env.STATE_KV.put(IG_POSTS_LAST_RUN_KV_KEY, String(Date.now()));
+  }
   return summary;
 }
 
@@ -1204,15 +1215,22 @@ export default {
           sentCount: summary.sentCount,
         });
 
-        // 透過 KV 時間戳精準每 90 分鐘同時檢查一次 IG Stories + IG 貼文
-        let lastRunMs = 0;
+        // IG Stories（每 12 小時）與 IG 貼文（每 6 小時）各自獨立計時
+        let lastStoriesMs = 0;
+        let lastPostsMs = 0;
         if (env.STATE_KV) {
-          const rawTs = await env.STATE_KV.get(STORIES_LAST_RUN_KV_KEY);
-          if (rawTs) lastRunMs = Number(rawTs) || 0;
+          const [rawStoriesTs, rawPostsTs] = await Promise.all([
+            env.STATE_KV.get(STORIES_LAST_RUN_KV_KEY),
+            env.STATE_KV.get(IG_POSTS_LAST_RUN_KV_KEY),
+          ]);
+          if (rawStoriesTs) lastStoriesMs = Number(rawStoriesTs) || 0;
+          if (rawPostsTs) lastPostsMs = Number(rawPostsTs) || 0;
         }
-        if (Date.now() - lastRunMs >= STORIES_INTERVAL_MS) {
+        if (Date.now() - lastStoriesMs >= STORIES_INTERVAL_MS) {
           const storySummary = await runStoriesCheck(env, false);
           logEvent("scheduled_stories_done", { cron: controller.cron, ...storySummary });
+        }
+        if (Date.now() - lastPostsMs >= IG_POSTS_INTERVAL_MS) {
           const postSummary = await runIgPostsCheck(env, false);
           logEvent("scheduled_ig_posts_done", { cron: controller.cron, ...postSummary });
         }

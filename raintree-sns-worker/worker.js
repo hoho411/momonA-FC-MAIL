@@ -1,0 +1,1222 @@
+const MAX_SAVED_IDS = 30;
+const MAX_SAVED_STORY_IDS = 120;
+const STATUS_KV_KEY = "last_status";
+const STORIES_STATUS_KV_KEY = "last_stories_status";
+const STORIES_SEEN_KV_KEY = "seen_ig_stories";
+const STORIES_LAST_RUN_KV_KEY = "last_stories_run_ms";
+const STORIES_INTERVAL_MS = 90 * 60 * 1000; // 每 90 分鐘一次
+const APIFY_STORY_ACTOR = "data-slayer~instagram-stories-scraper";
+const APIFY_POST_ACTOR = "sones~instagram-posts-scraper-lowcost";
+const IG_POSTS_STATUS_KV_KEY = "last_ig_posts_status";
+const IG_POSTS_SEEN_KV_KEY = "seen_ig_posts";
+const MAX_SAVED_IG_POST_IDS = 120;
+
+const BATCH_SIZE = 12;
+const CURSOR_KV_KEY = "feed_cursor";
+
+const IG_STORY_USERS = {
+  raintree_rt: { group: "Rain Tree", name: "Rain Tree（公式）", tag: "RainTree" },
+  asamiya_hinata_: { group: "Rain Tree", name: "朝宮日向", tag: "朝宮日向" },
+  ayase_kotori_: { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり" },
+  ichiharatsumugi: { group: "Rain Tree", name: "市原紬希", tag: "市原紬希" },
+  endo_rino: { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃" },
+  katase_manaka: { group: "Rain Tree", name: "片瀬真花", tag: "片瀬真花" },
+  kato_shu_: { group: "Rain Tree", name: "加藤柊", tag: "加藤柊" },
+  _satorica: { group: "Rain Tree", name: "佐藤莉華", tag: "佐藤莉華" },
+  suzuno_mio: { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお" },
+  nagase_mari_: { group: "Rain Tree", name: "永瀬真梨", tag: "永瀬真梨" },
+  nakamata_miki: { group: "Rain Tree", name: "仲俣美希", tag: "仲俣美希" },
+  niino_fuka: { group: "Rain Tree", name: "新野楓果", tag: "新野楓果" },
+  hashimoto_maki_: { group: "Rain Tree", name: "橋本真希", tag: "橋本真希" },
+  hayama_rico: { group: "Rain Tree", name: "葉山莉瑚", tag: "葉山莉瑚" },
+  mizuno_noa_: { group: "Rain Tree", name: "水野乃愛", tag: "水野乃愛" },
+  momose_suzuna: { group: "Rain Tree", name: "百瀬紗菜", tag: "百瀬紗菜" },
+  yoshikawa_umi: { group: "Rain Tree", name: "吉川海未", tag: "吉川海未" },
+};
+
+const PLATFORM_META = {
+  x: { label: "X", icon: "𝕏", route: (h) => `/twitter/user/${h}` },
+  instagram: { label: "Instagram", icon: "📸", route: (h) => `/instagram/user/${h}` },
+  tiktok: { label: "TikTok", icon: "🎵", route: (h) => `/tiktok/user/@${h}` },
+};
+
+const TARGETS = [
+  // Rain Tree 公式
+  { group: "Rain Tree", name: "Rain Tree（公式）", tag: "RainTree", platform: "x", handle: "RainTree_RT" },
+  { group: "Rain Tree", name: "Rain Tree（公式）", tag: "RainTree", platform: "instagram", handle: "raintree_rt" },
+  { group: "Rain Tree", name: "Rain Tree（公式）", tag: "RainTree", platform: "tiktok", handle: "raintree_rt" },
+
+  // 朝宮 日向
+  { group: "Rain Tree", name: "朝宮日向", tag: "朝宮日向", platform: "x", handle: "asamiya_hinata_" },
+  { group: "Rain Tree", name: "朝宮日向", tag: "朝宮日向", platform: "instagram", handle: "asamiya_hinata_" },
+  { group: "Rain Tree", name: "朝宮日向", tag: "朝宮日向", platform: "tiktok", handle: "asamiya_hinata_319" },
+
+  // 綾瀬 ことり
+  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "x", handle: "ayase_kotori_" },
+  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "instagram", handle: "ayase_kotori_" },
+  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "tiktok", handle: "chimakotori" },
+
+  // 市原 紬希
+  { group: "Rain Tree", name: "市原紬希", tag: "市原紬希", platform: "x", handle: "ichiharatsumugi" },
+  { group: "Rain Tree", name: "市原紬希", tag: "市原紬希", platform: "instagram", handle: "ichiharatsumugi" },
+  { group: "Rain Tree", name: "市原紬希", tag: "市原紬希", platform: "tiktok", handle: "1hara_tumug1" },
+
+  // 遠藤 莉乃
+  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "x", handle: "endo_rino_" },
+  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "instagram", handle: "endo_rino" },
+  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "tiktok", handle: "endo_rino" },
+
+  // 片瀬 真花
+  { group: "Rain Tree", name: "片瀬真花", tag: "片瀬真花", platform: "x", handle: "katase_manaka" },
+  { group: "Rain Tree", name: "片瀬真花", tag: "片瀬真花", platform: "instagram", handle: "katase_manaka" },
+  { group: "Rain Tree", name: "片瀬真花", tag: "片瀬真花", platform: "tiktok", handle: "katase_manaka" },
+
+  // 加藤 柊
+  { group: "Rain Tree", name: "加藤柊", tag: "加藤柊", platform: "x", handle: "kato_shu_" },
+  { group: "Rain Tree", name: "加藤柊", tag: "加藤柊", platform: "instagram", handle: "kato_shu_" },
+  { group: "Rain Tree", name: "加藤柊", tag: "加藤柊", platform: "tiktok", handle: "kato_shu_" },
+
+  // 佐藤 莉華
+  { group: "Rain Tree", name: "佐藤莉華", tag: "佐藤莉華", platform: "x", handle: "_satorica" },
+  { group: "Rain Tree", name: "佐藤莉華", tag: "佐藤莉華", platform: "instagram", handle: "_satorica" },
+  { group: "Rain Tree", name: "佐藤莉華", tag: "佐藤莉華", platform: "tiktok", handle: "_satorica" },
+
+  // 鈴野 みお
+  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "x", handle: "suzuno_mio" },
+  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "instagram", handle: "suzuno_mio" },
+  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "tiktok", handle: "raintree_mio_0129" },
+  { group: "Rain Tree", name: "姉を自慢してみるなど。（鈴野みお）", tag: "鈴野みお", platform: "tiktok", handle: "jimannoanetati" },
+
+  // 永瀬 真梨
+  { group: "Rain Tree", name: "永瀬真梨", tag: "永瀬真梨", platform: "x", handle: "nagase_mari_" },
+  { group: "Rain Tree", name: "永瀬真梨", tag: "永瀬真梨", platform: "instagram", handle: "nagase_mari_" },
+  { group: "Rain Tree", name: "永瀬真梨", tag: "永瀬真梨", platform: "tiktok", handle: "nagasemari_" },
+
+  // 仲俣 美希
+  { group: "Rain Tree", name: "仲俣美希", tag: "仲俣美希", platform: "x", handle: "nakamata_miki" },
+  { group: "Rain Tree", name: "仲俣美希", tag: "仲俣美希", platform: "instagram", handle: "nakamata_miki" },
+  { group: "Rain Tree", name: "仲俣美希", tag: "仲俣美希", platform: "tiktok", handle: "miki_can_do_it" },
+
+  // 新野 楓果
+  { group: "Rain Tree", name: "新野楓果", tag: "新野楓果", platform: "x", handle: "niino_fuka" },
+  { group: "Rain Tree", name: "新野楓果", tag: "新野楓果", platform: "instagram", handle: "niino_fuka" },
+  { group: "Rain Tree", name: "新野楓果", tag: "新野楓果", platform: "tiktok", handle: "niino_fuka" },
+
+  // 橋本 真希
+  { group: "Rain Tree", name: "橋本真希", tag: "橋本真希", platform: "x", handle: "hashimoto_maki_" },
+  { group: "Rain Tree", name: "橋本真希", tag: "橋本真希", platform: "instagram", handle: "hashimoto_maki_" },
+  { group: "Rain Tree", name: "橋本真希", tag: "橋本真希", platform: "tiktok", handle: "_maki_430" },
+
+  // 葉山 莉瑚
+  { group: "Rain Tree", name: "葉山莉瑚", tag: "葉山莉瑚", platform: "x", handle: "hayama_rico_" },
+  { group: "Rain Tree", name: "葉山莉瑚", tag: "葉山莉瑚", platform: "instagram", handle: "hayama_rico" },
+  { group: "Rain Tree", name: "葉山莉瑚", tag: "葉山莉瑚", platform: "tiktok", handle: "hayama._.rico" },
+
+  // 水野 乃愛
+  { group: "Rain Tree", name: "水野乃愛", tag: "水野乃愛", platform: "x", handle: "mizuno_noa_" },
+  { group: "Rain Tree", name: "水野乃愛", tag: "水野乃愛", platform: "instagram", handle: "mizuno_noa_" },
+  { group: "Rain Tree", name: "水野乃愛", tag: "水野乃愛", platform: "tiktok", handle: "noachan_u._.u" },
+
+  // 百瀬 紗菜
+  { group: "Rain Tree", name: "百瀬紗菜", tag: "百瀬紗菜", platform: "x", handle: "momose_suzuna" },
+  { group: "Rain Tree", name: "百瀬紗菜", tag: "百瀬紗菜", platform: "instagram", handle: "momose_suzuna" },
+  { group: "Rain Tree", name: "百瀬紗菜", tag: "百瀬紗菜", platform: "tiktok", handle: "momose__suzuna" },
+
+  // 吉川 海未
+  { group: "Rain Tree", name: "吉川海未", tag: "吉川海未", platform: "x", handle: "yoshikawa_umi" },
+  { group: "Rain Tree", name: "吉川海未", tag: "吉川海未", platform: "instagram", handle: "yoshikawa_umi" },
+  { group: "Rain Tree", name: "吉川海未", tag: "吉川海未", platform: "tiktok", handle: "yoshikawa_umi" },
+];
+
+function logEvent(event, data = {}) {
+  console.log(JSON.stringify({ event, ...data }));
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getRssHubBases(env) {
+  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.ktachibana.party,https://rsshub.rssforever.com,https://rsshub.app";
+  return raw
+    .split(",")
+    .map((s) => s.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+}
+
+function feedKey(target) {
+  return `seen:${target.platform}:${target.handle}`;
+}
+
+function safeFromCodePoint(code) {
+  if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return "";
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return "";
+  }
+}
+
+function decodeXmlEntities(str) {
+  return String(str || "")
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&#(\d+);/g, (_, c) => safeFromCodePoint(Number(c)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => safeFromCodePoint(parseInt(h, 16)))
+    .replace(/&amp;/g, "&");
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#39;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, (_, c) => safeFromCodePoint(Number(c)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => safeFromCodePoint(parseInt(h, 16)))
+    .replace(/&amp;/gi, "&");
+}
+
+function stripHtml(html) {
+  // 1) 先解開 CDATA 與外層 XML 實體，還原 RSSHub 放進 <description> 的 HTML 標籤
+  //    （推文原本的 < / > 在雙層編碼下會保持為 &lt; / &gt;）
+  const unescapedXml = decodeXmlEntities(html);
+  // 2) 處理 RSSHub 引用區塊與常見標籤
+  const cleaned = unescapedXml
+    .replace(/<hr[^>]*>\s*<div[^>]*class=["'][^"']*rsshub-quote[^"']*["'][^>]*>/gi, "\n\n")
+    .replace(/<hr[^>]*>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div)>/gi, "\n")
+    .replace(/<small[^>]*>[\s\S]*?<\/small>/gi, "")
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<[^>]+>/g, "");
+  // 3) 最後再解碼內層 HTML 實體（保留推文原本的 <3、>ω<、^>~<^ 與 emoji），不再跑標籤正則
+  return decodeHtmlEntities(cleaned)
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function extractTag(block, tagName) {
+  const re = new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "i");
+  const m = block.match(re);
+  return m ? m[1] : "";
+}
+
+function extractAllImages(html) {
+  const decoded = decodeXmlEntities(html);
+  const imgs = [];
+  const re = /<img[^>]+src=["']([^"']+)["']/gi;
+  let m;
+  while ((m = re.exec(decoded)) !== null) {
+    const src = decodeHtmlEntities(m[1].trim());
+    if (src && !imgs.includes(src)) {
+      imgs.push(src);
+    }
+    if (imgs.length >= 10) break;
+  }
+  return imgs;
+}
+
+function parseRssOrAtom(xml) {
+  const items = [];
+
+  // RSS 2.0 <item>
+  const rssMatches = xml.match(/<item[\s\S]*?<\/item>/gi) || [];
+  for (const block of rssMatches) {
+    const guid = stripHtml(extractTag(block, "guid"));
+    const link = stripHtml(extractTag(block, "link"));
+    const title = stripHtml(extractTag(block, "title"));
+    const rawDesc = extractTag(block, "description");
+    const desc = stripHtml(rawDesc);
+    const pubDate = stripHtml(extractTag(block, "pubDate"));
+    const images = extractAllImages(rawDesc);
+    const id = guid || link || title;
+    if (id) items.push({ id, title, desc, link, pubDate, images, image: images[0] || "" });
+  }
+  if (items.length > 0) return items;
+
+  // Atom <entry>
+  const atomMatches = xml.match(/<entry[\s\S]*?<\/entry>/gi) || [];
+  for (const block of atomMatches) {
+    const idTag = stripHtml(extractTag(block, "id"));
+    const linkMatch = block.match(/<link[^>]+href=["']([^"']+)["']/i);
+    const link = linkMatch ? linkMatch[1].trim() : stripHtml(extractTag(block, "link"));
+    const title = stripHtml(extractTag(block, "title"));
+    const rawContent = extractTag(block, "content") || extractTag(block, "summary");
+    const desc = stripHtml(rawContent);
+    const pubDate = stripHtml(extractTag(block, "published") || extractTag(block, "updated"));
+    const images = extractAllImages(rawContent);
+    const id = idTag || link || title;
+    if (id) items.push({ id, title, desc, link, pubDate, images, image: images[0] || "" });
+  }
+  return items;
+}
+
+function formatHkTime(rawDate) {
+  if (!rawDate) return "";
+  const dt = new Date(rawDate);
+  if (Number.isNaN(dt.getTime())) return rawDate;
+  const hk = new Date(dt.getTime() + 8 * 60 * 60 * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${hk.getUTCFullYear()}-${p(hk.getUTCMonth() + 1)}-${p(hk.getUTCDate())} ${p(hk.getUTCHours())}:${p(hk.getUTCMinutes())}:${p(hk.getUTCSeconds())}`;
+}
+
+async function fetchFeedFromRssHub(bases, route) {
+  const errors = [];
+  for (const base of bases) {
+    const url = `${base}${route}`;
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; IdolsSNSBot/1.0)",
+          Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+        signal: AbortSignal.timeout(18000),
+      });
+      const text = await res.text();
+      if (res.ok && (text.includes("<rss") || text.includes("<feed"))) {
+        return { ok: true, base, items: parseRssOrAtom(text) };
+      }
+      errors.push(`${base} -> HTTP ${res.status} (${text.slice(0, 80).replace(/\s+/g, " ")})`);
+    } catch (err) {
+      errors.push(`${base} -> ${err}`);
+    }
+  }
+  return { ok: false, errors };
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function buildSourceReplyMarkup(url) {
+  const safeUrl = String(url || "").trim();
+  if (!/^https?:\/\//i.test(safeUrl)) return undefined;
+  return {
+    inline_keyboard: [[{ text: "🔗 Source Link", url: safeUrl }]],
+  };
+}
+
+function buildSourceHtmlLink(url) {
+  const safeUrl = String(url || "").trim();
+  if (!/^https?:\/\//i.test(safeUrl)) return "";
+  const attrUrl = escapeHtml(safeUrl).replace(/"/g, "&quot;");
+  return `<a href="${attrUrl}">🔗 原文連結</a>`;
+}
+
+// 仿照 @TwitterPreviewbot：透過 FxTwitter API 補齊 X 推文的全部原圖與影片
+async function fetchFxTwitterMedia(link) {
+  const m = String(link || "").match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/([^/?#]+)\/status\/(\d+)/i);
+  if (!m) return null;
+  const [, screenName, statusId] = m;
+  try {
+    const res = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(screenName)}/status/${statusId}`, {
+      headers: { "User-Agent": "IdolsSNSBot/1.0" },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const media = data?.tweet?.media;
+    if (!media) return null;
+    const items = [];
+    for (const p of media.photos || []) {
+      if (p?.url) items.push({ type: "photo", url: p.url });
+    }
+    for (const v of media.videos || []) {
+      if (v?.url) items.push({ type: "video", url: v.url });
+    }
+    return items.length ? items.slice(0, 10) : null;
+  } catch (err) {
+    logEvent("fxtwitter_fetch_error", { link, error: String(err) });
+    return null;
+  }
+}
+
+async function sendSourceButtonReply(env, replyMarkup, replyToMessageId, text = "🔗 Source Link") {
+  if (!replyMarkup) return true;
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+  const payload = {
+    chat_id: env.TG_CHAT_ID,
+    text,
+    reply_markup: replyMarkup,
+    disable_web_page_preview: true,
+  };
+  if (replyToMessageId) {
+    payload.reply_parameters = { message_id: replyToMessageId };
+  }
+  try {
+    const r = await fetch(`${apiBase}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return r.ok;
+  } catch (err) {
+    logEvent("telegram_button_reply_error", { error: String(err) });
+    return false;
+  }
+}
+
+async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, replyMarkup) {
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+  const media = mediaItems.slice(0, 10).map((m, idx) => {
+    const entry = {
+      type: m.type === "video" ? "video" : "photo",
+      media: m.url,
+    };
+    if (idx === 0 && caption) {
+      entry.caption = caption;
+      entry.parse_mode = "HTML";
+    }
+    return entry;
+  });
+
+  try {
+    const r = await fetch(`${apiBase}/sendMediaGroup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, media }),
+    });
+    if (!r.ok) {
+      logEvent("telegram_mediagroup_failed", { status: r.status });
+      return { ok: false, firstMessageId: null };
+    }
+    const data = await r.json().catch(() => null);
+    const firstMessageId = data?.result?.[0]?.message_id || null;
+    if (extraText) {
+      await sendLongTelegramText(env, extraText, replyMarkup, firstMessageId);
+    } else if (replyMarkup) {
+      await sendSourceButtonReply(env, replyMarkup, firstMessageId, "👆 原文連結");
+    }
+    return { ok: true, firstMessageId };
+  } catch (err) {
+    logEvent("telegram_mediagroup_error", { error: String(err) });
+    return { ok: false, firstMessageId: null };
+  }
+}
+
+async function sendTelegram(env, item, target) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
+    logEvent("telegram_missing_env");
+    return false;
+  }
+
+  const meta = PLATFORM_META[target.platform];
+  const hkTime = formatHkTime(item.pubDate);
+  const rawBody = (item.desc || item.title || "").trim();
+  const zhBody = rawBody ? await translateToZhTW(env, rawBody) : "";
+
+  const headerLines = [
+    escapeHtml(`${meta.icon} #${target.tag} | ${meta.label} 新動態`),
+    escapeHtml(`團體：${target.group}（@${target.handle}）`),
+  ];
+  if (hkTime) headerLines.push(escapeHtml(`📅 ${hkTime}（香港時間）`));
+
+  const parts = [headerLines.join("\n")];
+  if (rawBody) parts.push("---------------------------\n💌 [原文]\n" + escapeHtml(rawBody));
+  if (zhBody) parts.push("---------------------------\n✨ [繁中翻譯]\n" + escapeHtml(zhBody));
+
+  const fullText = parts.join("\n\n");
+  const extraText = parts.slice(1).join("\n\n");
+  const replyMarkup = buildSourceReplyMarkup(item.link);
+  const visibleLen =
+    headerLines.join("\n").length +
+    (rawBody ? rawBody.length + 45 : 0) +
+    (zhBody ? zhBody.length + 45 : 0);
+  const fitsCaption = visibleLen <= 980;
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+
+  // 優先使用 FxTwitter API 補齊 X 推文的所有原圖／影片；失敗則回退 RSSHub 抓到的所有圖片
+  let mediaItems = [];
+  if (target.platform === "x" && item.link) {
+    const fxMedia = await fetchFxTwitterMedia(item.link);
+    if (fxMedia && fxMedia.length) {
+      mediaItems = fxMedia;
+    }
+  }
+  if (!mediaItems.length) {
+    const rssImages = Array.isArray(item.images) && item.images.length
+      ? item.images
+      : (item.image ? [item.image] : []);
+    mediaItems = rssImages.map((url) => ({ type: "photo", url }));
+  }
+
+  // 多圖 / 影片相簿（Telegram sendMediaGroup 不支援 reply_markup，改將連結直接嵌入 caption）
+  if (mediaItems.length >= 2) {
+    const sourceHtmlLink = fitsCaption ? buildSourceHtmlLink(item.link) : "";
+    const groupCaption = fitsCaption
+      ? (sourceHtmlLink ? `${fullText}\n\n${sourceHtmlLink}` : fullText)
+      : headerLines.join("\n");
+    const groupExtra = fitsCaption ? "" : extraText;
+    const groupReplyMarkup = sourceHtmlLink ? undefined : replyMarkup;
+    const mg = await sendTelegramMediaGroup(env, mediaItems, groupCaption, groupExtra, groupReplyMarkup);
+    if (mg.ok) return true;
+  }
+
+  // 單一媒體（圖片或影片）：直接把 Source Link 獨立按鈕掛在下方
+  if (mediaItems.length >= 1) {
+    const first = mediaItems[0];
+    const isVideo = first.type === "video";
+    const endpoint = isVideo ? "sendVideo" : "sendPhoto";
+    try {
+      const payload = {
+        chat_id: env.TG_CHAT_ID,
+        [isVideo ? "video" : "photo"]: first.url,
+        caption: fitsCaption ? fullText : headerLines.join("\n"),
+        parse_mode: "HTML",
+      };
+      if (fitsCaption && replyMarkup) {
+        payload.reply_markup = replyMarkup;
+      }
+      const r = await fetch(`${apiBase}/${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (r.ok) {
+        if (!fitsCaption) {
+          return await sendLongTelegramText(env, extraText, replyMarkup);
+        }
+        return true;
+      }
+      logEvent("telegram_media_fallback_to_text", { status: r.status, type: first.type });
+    } catch (err) {
+      logEvent("telegram_media_error", { error: String(err), type: first.type });
+    }
+  }
+
+  return await sendLongTelegramText(env, fullText, replyMarkup);
+}
+
+async function runCheck(env, runAll = false) {
+  const bases = getRssHubBases(env);
+  const enableIg = env.ENABLE_INSTAGRAM === "true";
+  const allTargets = TARGETS.filter((t) => t.platform !== "instagram" || enableIg);
+
+  let activeTargets = allTargets;
+  let startIdx = 0;
+  let nextCursor = 0;
+  if (!runAll && allTargets.length > BATCH_SIZE) {
+    if (env.STATE_KV) {
+      const rawCursor = await env.STATE_KV.get(CURSOR_KV_KEY);
+      startIdx = Number.parseInt(rawCursor || "0", 10);
+      if (!Number.isFinite(startIdx) || startIdx < 0 || startIdx >= allTargets.length) {
+        startIdx = 0;
+      }
+    }
+    activeTargets = allTargets.slice(startIdx, startIdx + BATCH_SIZE);
+    nextCursor = startIdx + BATCH_SIZE >= allTargets.length ? 0 : startIdx + BATCH_SIZE;
+    if (env.STATE_KV) {
+      await env.STATE_KV.put(CURSOR_KV_KEY, String(nextCursor));
+    }
+  }
+
+  const results = [];
+  let sentCount = 0;
+
+  for (let idx = 0; idx < activeTargets.length; idx++) {
+    const target = activeTargets[idx];
+    if (idx > 0) await sleep(400);
+    const meta = PLATFORM_META[target.platform];
+    const route = meta.route(target.handle);
+    const feedRes = await fetchFeedFromRssHub(bases, route);
+
+    if (!feedRes.ok) {
+      logEvent("feed_fetch_failed", {
+        target: `${target.name}/${target.platform}`,
+        errors: feedRes.errors,
+      });
+      results.push({
+        name: target.name,
+        platform: target.platform,
+        handle: target.handle,
+        ok: false,
+        errors: feedRes.errors,
+      });
+      continue;
+    }
+
+    const items = feedRes.items;
+    if (!items.length) {
+      results.push({ name: target.name, platform: target.platform, handle: target.handle, ok: true, items: 0 });
+      continue;
+    }
+
+    const key = feedKey(target);
+    let seen = [];
+    if (env.STATE_KV) {
+      const raw = await env.STATE_KV.get(key);
+      if (raw) {
+        try {
+          seen = JSON.parse(raw);
+        } catch {
+          seen = [];
+        }
+      }
+    }
+
+    // 首次追蹤該帳號時，先記錄目前既有貼文 ID，避免第一次跑洗版
+    if (!seen.length) {
+      const initialIds = items.slice(0, MAX_SAVED_IDS).map((i) => i.id);
+      if (env.STATE_KV) {
+        await env.STATE_KV.put(key, JSON.stringify(initialIds));
+      }
+      results.push({
+        name: target.name,
+        platform: target.platform,
+        handle: target.handle,
+        ok: true,
+        source: feedRes.base,
+        seeded: initialIds.length,
+        pushed: 0,
+      });
+      continue;
+    }
+
+    const newItems = [];
+    for (const item of items) {
+      if (seen.includes(item.id)) break;
+      newItems.push(item);
+    }
+    newItems.reverse();
+
+    let pushed = 0;
+    for (const item of newItems) {
+      const ok = await sendTelegram(env, item, target);
+      if (ok) {
+        seen.unshift(item.id);
+        pushed += 1;
+        sentCount += 1;
+        if (env.STATE_KV) {
+          await env.STATE_KV.put(key, JSON.stringify(seen.slice(0, MAX_SAVED_IDS)));
+        }
+      }
+    }
+
+    results.push({
+      name: target.name,
+      platform: target.platform,
+      handle: target.handle,
+      ok: true,
+      source: feedRes.base,
+      pushed,
+    });
+  }
+
+  const summary = {
+    checkedAt: new Date().toISOString(),
+    batchStart: startIdx,
+    nextCursor,
+    allFeedsCount: allTargets.length,
+    totalFeeds: activeTargets.length,
+    okFeeds: results.filter((r) => r.ok).length,
+    instagramEnabled: enableIg,
+    sentCount,
+    results,
+  };
+
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(STATUS_KV_KEY, JSON.stringify(summary));
+  }
+  return summary;
+}
+
+async function sendTelegramStory(env, story) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
+    logEvent("telegram_missing_env");
+    return false;
+  }
+
+  const username = String(story.creator_username || story.user?.username || "").toLowerCase();
+  const info = IG_STORY_USERS[username] || { group: "IG", name: username, tag: username };
+  const takenTs = story.taken_at_ts || story.taken_at;
+  const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
+  const isVideo = Boolean(story.is_video || story.media_type === 2 || story.video_url);
+  const mediaUrl = isVideo
+    ? (story.video_url || story.video_versions?.[0]?.url || story.media_url)
+    : (story.media_url || story.image_versions?.items?.[0]?.url || story.thumbnail_url);
+
+  const storyCaption = String(story.caption_text || "").trim();
+  const storyZh = storyCaption ? await translateToZhTW(env, storyCaption) : "";
+  const lines = [
+    escapeHtml(`⏳ #${info.tag} | Instagram Story ${isVideo ? "影片" : "相片"}`),
+    escapeHtml(`團體：${info.group}（@${username}）`),
+  ];
+  if (hkTime) lines.push(escapeHtml(`📅 ${hkTime}（香港時間）`));
+  if (storyCaption) {
+    lines.push("---------------------------");
+    lines.push("💌 [原文]\n" + escapeHtml(storyCaption.slice(0, 350)));
+  }
+  if (storyZh) {
+    lines.push("---------------------------");
+    lines.push("✨ [繁中翻譯]\n" + escapeHtml(storyZh.slice(0, 350)));
+  }
+  const caption = lines.join("\n");
+  const replyMarkup = buildSourceReplyMarkup(story.story_permalink);
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+
+  if (mediaUrl) {
+    // 優先下載影片/圖片二進位檔再上傳給 Telegram（避免 IG CDN 防盜鏈或短效連結失效）
+    try {
+      const mRes = await fetch(mediaUrl, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+        signal: AbortSignal.timeout(25000),
+      });
+      if (mRes.ok) {
+        const buf = await mRes.arrayBuffer();
+        const form = new FormData();
+        form.append("chat_id", env.TG_CHAT_ID);
+        form.append("caption", caption);
+        form.append("parse_mode", "HTML");
+        if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
+        if (isVideo) {
+          form.append("video", new Blob([buf], { type: "video/mp4" }), `story_${story.id}.mp4`);
+          const r = await fetch(`${apiBase}/sendVideo`, { method: "POST", body: form });
+          if (r.ok) return true;
+          logEvent("tg_story_video_upload_failed", { status: r.status });
+        } else {
+          form.append("photo", new Blob([buf], { type: "image/jpeg" }), `story_${story.id}.jpg`);
+          const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
+          if (r.ok) return true;
+          logEvent("tg_story_photo_upload_failed", { status: r.status });
+        }
+      }
+    } catch (err) {
+      logEvent("tg_story_download_error", { error: String(err) });
+    }
+
+    // Fallback: 直接傳 URL
+    try {
+      const endpoint = isVideo ? "sendVideo" : "sendPhoto";
+      const payload = isVideo
+        ? { chat_id: env.TG_CHAT_ID, video: mediaUrl, caption, parse_mode: "HTML" }
+        : { chat_id: env.TG_CHAT_ID, photo: mediaUrl, caption, parse_mode: "HTML" };
+      if (replyMarkup) payload.reply_markup = replyMarkup;
+      const r = await fetch(`${apiBase}/${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (r.ok) return true;
+    } catch (err) {
+      logEvent("tg_story_url_error", { error: String(err) });
+    }
+  }
+
+  // 最後保底只送文字通知
+  try {
+    const payload = { chat_id: env.TG_CHAT_ID, text: caption, parse_mode: "HTML", disable_web_page_preview: true };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    const r = await fetch(`${apiBase}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return r.ok;
+  } catch (err) {
+    logEvent("tg_story_text_error", { error: String(err) });
+    return false;
+  }
+}
+
+async function runStoriesCheck(env, seedOnly = false) {
+  if (!env.APIFY_TOKEN) {
+    return { ok: false, error: "缺少 APIFY_TOKEN Secret" };
+  }
+
+  const usernames = Object.keys(IG_STORY_USERS);
+  let stories = [];
+  try {
+    const res = await fetch(
+      `https://api.apify.com/v2/acts/${APIFY_STORY_ACTOR}/run-sync-get-dataset-items?token=${encodeURIComponent(env.APIFY_TOKEN)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ usernames }),
+        signal: AbortSignal.timeout(90000),
+      },
+    );
+    if (!res.ok) {
+      const errText = await res.text();
+      const summary = { checkedAt: new Date().toISOString(), ok: false, status: res.status, error: errText.slice(0, 300) };
+      if (env.STATE_KV) {
+        await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
+        await env.STATE_KV.put(STORIES_LAST_RUN_KV_KEY, String(Date.now()));
+      }
+      return summary;
+    }
+    stories = await res.json();
+    if (!Array.isArray(stories)) stories = [];
+  } catch (err) {
+    const summary = { checkedAt: new Date().toISOString(), ok: false, error: String(err) };
+    if (env.STATE_KV) {
+      await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
+      await env.STATE_KV.put(STORIES_LAST_RUN_KV_KEY, String(Date.now()));
+    }
+    return summary;
+  }
+
+  let seen = [];
+  if (env.STATE_KV) {
+    const raw = await env.STATE_KV.get(STORIES_SEEN_KV_KEY);
+    if (raw) {
+      try {
+        seen = JSON.parse(raw);
+      } catch {
+        seen = [];
+      }
+    }
+  }
+
+  // 依發佈時間由舊到新排序
+  stories.sort((a, b) => Number(a.taken_at_ts || a.taken_at || 0) - Number(b.taken_at_ts || b.taken_at || 0));
+
+  let pushed = 0;
+  let seeded = 0;
+  if (seedOnly || !seen.length) {
+    for (const s of stories) {
+      const sid = String(s.id || s.code || "");
+      if (sid && !seen.includes(sid)) {
+        seen.push(sid);
+        seeded += 1;
+      }
+    }
+  } else {
+    for (const s of stories) {
+      const sid = String(s.id || s.code || "");
+      if (!sid || seen.includes(sid)) continue;
+      const ok = await sendTelegramStory(env, s);
+      if (ok) {
+        seen.push(sid);
+        pushed += 1;
+      }
+    }
+  }
+
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(STORIES_SEEN_KV_KEY, JSON.stringify(seen.slice(-MAX_SAVED_STORY_IDS)));
+  }
+
+  const summary = {
+    checkedAt: new Date().toISOString(),
+    ok: true,
+    totalActiveStories: stories.length,
+    seeded,
+    pushed,
+    usernames,
+  };
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
+    await env.STATE_KV.put(STORIES_LAST_RUN_KV_KEY, String(Date.now()));
+  }
+  return summary;
+}
+
+const TRANSLATION_ATTEMPTS = [
+  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 2500, label: "gemini-4-hydrogen (第 1 次)" },
+  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 0, label: "gemini-4-hydrogen (第 2 次重試)" },
+  { model: "gemini-3.5-flash-lite", generationConfig: null, retrySleepMs: 0, label: "gemini-3.5-flash-lite" },
+  { model: "gemini-3.1-flash-lite", generationConfig: null, retrySleepMs: 0, label: "gemini-3.1-flash-lite" },
+];
+
+function extractInteractionText(data) {
+  if (typeof data?.output_text === "string" && data.output_text.trim()) {
+    return data.output_text.trim();
+  }
+  if (Array.isArray(data?.steps)) {
+    const texts = [];
+    for (const step of data.steps) {
+      if (step?.type !== "model_output") continue;
+      for (const item of step.content || []) {
+        if (item?.type === "text" && typeof item.text === "string" && item.text.trim()) {
+          texts.push(item.text);
+        }
+      }
+    }
+    if (texts.length) return texts.join("\n").trim();
+  }
+  if (Array.isArray(data?.outputs)) {
+    const out = data.outputs
+      .filter((o) => o && (o.type === "text" || typeof o.text === "string"))
+      .map((o) => o.text || "")
+      .join("\n")
+      .trim();
+    if (out) return out;
+  }
+  return "";
+}
+
+async function translateToZhTW(env, jpText) {
+  const clean = String(jpText || "").trim();
+  if (!clean || !env.GEMINI_API_KEY) return "";
+
+  const sysInst =
+    "你是專業的日本偶像 SNS 翻譯員。" +
+    "請將以下日文貼文自然流暢地翻譯成繁體中文，保留原本的可愛語氣、表情符號、換行與 #hashtag。" +
+    "只輸出翻譯後的繁體中文內容，不要附加任何額外解釋。";
+
+  for (const attempt of TRANSLATION_ATTEMPTS) {
+    try {
+      const payload = {
+        model: attempt.model,
+        system_instruction: sysInst,
+        input: clean,
+        store: false,
+      };
+      if (attempt.generationConfig) payload.generation_config = attempt.generationConfig;
+
+      const res = await fetch("https://generativelanguage.googleapis.com/v1/interactions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": env.GEMINI_API_KEY,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const out = extractInteractionText(data);
+      if (out) {
+        logEvent("gemini_translate_ok", { label: attempt.label });
+        return out;
+      }
+    } catch (err) {
+      logEvent("gemini_translate_err", { label: attempt.label, error: String(err) });
+      if (attempt.retrySleepMs > 0) await sleep(attempt.retrySleepMs);
+    }
+  }
+  return "";
+}
+
+async function sendLongTelegramText(env, text, replyMarkup, replyToMessageId) {
+  const url = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`;
+  const chunks = [];
+  let current = "";
+  for (const line of text.split(/(?<=\n)/)) {
+    if (current.length + line.length > 3900) {
+      if (current) {
+        chunks.push(current.trimEnd());
+        current = "";
+      }
+      let rest = line;
+      while (rest.length > 3900) {
+        chunks.push(rest.slice(0, 3900));
+        rest = rest.slice(3900);
+      }
+      current = rest;
+    } else {
+      current += line;
+    }
+  }
+  if (current.trim()) chunks.push(current.trimEnd());
+
+  let allOk = true;
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const isFirst = i === 0;
+    const isLast = i === chunks.length - 1;
+    try {
+      const htmlPayload = {
+        chat_id: env.TG_CHAT_ID,
+        text: chunk,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      };
+      if (isFirst && replyToMessageId) htmlPayload.reply_parameters = { message_id: replyToMessageId };
+      if (isLast && replyMarkup) htmlPayload.reply_markup = replyMarkup;
+
+      let r = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(htmlPayload),
+      });
+      if (!r.ok && r.status === 400) {
+        const plainPayload = { chat_id: env.TG_CHAT_ID, text: chunk, disable_web_page_preview: true };
+        if (isFirst && replyToMessageId) plainPayload.reply_parameters = { message_id: replyToMessageId };
+        if (isLast && replyMarkup) plainPayload.reply_markup = replyMarkup;
+        r = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(plainPayload),
+        });
+      }
+      if (!r.ok) allOk = false;
+    } catch (err) {
+      logEvent("telegram_long_text_error", { error: String(err) });
+      allOk = false;
+    }
+  }
+  return allOk;
+}
+
+async function sendTelegramIgPost(env, post) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return false;
+
+  const username = String(post.scraped_username || post.user?.username || "").toLowerCase();
+  const info = IG_STORY_USERS[username] || { group: "IG", name: username, tag: username };
+  const takenTs = post.taken_at;
+  const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
+  const captionText = typeof post.caption === "string" ? post.caption.trim() : (post.caption?.text || "").trim();
+  const zhText = captionText ? await translateToZhTW(env, captionText) : "";
+  const postUrl = post.post_url || (post.code ? `https://www.instagram.com/p/${post.code}/` : "");
+
+  // 支援 IG 多圖輪播 (carousel_media)
+  const imgUrls = [];
+  if (Array.isArray(post.carousel_media)) {
+    for (const c of post.carousel_media) {
+      const u = c?.image_versions2?.candidates?.[0]?.url;
+      if (u && !imgUrls.includes(u)) imgUrls.push(u);
+      if (imgUrls.length >= 10) break;
+    }
+  }
+  if (!imgUrls.length && post.image_url) {
+    imgUrls.push(post.image_url);
+  }
+
+  const headerLines = [
+    escapeHtml(`📸 #${info.tag} | Instagram 新貼文`),
+    escapeHtml(`團體：${info.group}（@${username}）`),
+  ];
+  if (hkTime) headerLines.push(escapeHtml(`📅 ${hkTime}（香港時間）`));
+
+  const parts = [headerLines.join("\n")];
+  if (captionText) {
+    parts.push("---------------------------\n💌 [原文]\n" + escapeHtml(captionText));
+  }
+  if (zhText) {
+    parts.push("---------------------------\n✨ [繁中翻譯]\n" + escapeHtml(zhText));
+  }
+
+  const fullText = parts.join("\n\n");
+  const extraText = parts.slice(1).join("\n\n");
+  const replyMarkup = buildSourceReplyMarkup(postUrl);
+  const visibleLen =
+    headerLines.join("\n").length +
+    (captionText ? captionText.length + 45 : 0) +
+    (zhText ? zhText.length + 45 : 0);
+  const fitsCaption = visibleLen <= 980;
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+  let photoSent = false;
+
+  if (imgUrls.length >= 2) {
+    const mediaItems = imgUrls.map((url) => ({ type: "photo", url }));
+    const mg = await sendTelegramMediaGroup(
+      env,
+      mediaItems,
+      fitsCaption ? fullText : headerLines.join("\n"),
+      fitsCaption ? "" : extraText,
+      replyMarkup,
+    );
+    if (mg.ok) return true;
+  }
+
+  const imgUrl = imgUrls[0] || "";
+  if (imgUrl) {
+    const captionForPhoto = fitsCaption ? fullText : headerLines.join("\n");
+    try {
+      const mRes = await fetch(imgUrl, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (mRes.ok) {
+        const buf = await mRes.arrayBuffer();
+        const form = new FormData();
+        form.append("chat_id", env.TG_CHAT_ID);
+        form.append("caption", captionForPhoto);
+        form.append("parse_mode", "HTML");
+        if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
+        form.append("photo", new Blob([buf], { type: "image/jpeg" }), `post_${post.code || "ig"}.jpg`);
+        const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
+        if (r.ok) photoSent = true;
+      }
+    } catch (err) {
+      logEvent("tg_ig_post_download_error", { error: String(err) });
+    }
+
+    if (!photoSent) {
+      try {
+        const payload = {
+          chat_id: env.TG_CHAT_ID,
+          photo: imgUrl,
+          caption: captionForPhoto,
+          parse_mode: "HTML",
+        };
+        if (fitsCaption && replyMarkup) payload.reply_markup = replyMarkup;
+        const r = await fetch(`${apiBase}/sendPhoto`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (r.ok) photoSent = true;
+      } catch (err) {
+        logEvent("tg_ig_post_url_error", { error: String(err) });
+      }
+    }
+  }
+
+  if (photoSent && fitsCaption) return true;
+  if (photoSent && !fitsCaption) {
+    return await sendLongTelegramText(env, extraText, replyMarkup);
+  }
+  return await sendLongTelegramText(env, fullText, replyMarkup);
+}
+
+async function runIgPostsCheck(env, seedOnly = false) {
+  if (!env.APIFY_TOKEN) return { ok: false, error: "缺少 APIFY_TOKEN Secret" };
+
+  const usernames = Object.keys(IG_STORY_USERS);
+  let posts = [];
+  try {
+    const res = await fetch(
+      `https://api.apify.com/v2/acts/${APIFY_POST_ACTOR}/run-sync-get-dataset-items?token=${encodeURIComponent(env.APIFY_TOKEN)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ usernames, resultsLimit: 2 }),
+        signal: AbortSignal.timeout(90000),
+      },
+    );
+    if (!res.ok) {
+      const errText = await res.text();
+      const summary = { checkedAt: new Date().toISOString(), ok: false, status: res.status, error: errText.slice(0, 300) };
+      if (env.STATE_KV) await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+      return summary;
+    }
+    posts = await res.json();
+    if (!Array.isArray(posts)) posts = [];
+  } catch (err) {
+    const summary = { checkedAt: new Date().toISOString(), ok: false, error: String(err) };
+    if (env.STATE_KV) await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+    return summary;
+  }
+
+  let seen = [];
+  if (env.STATE_KV) {
+    const raw = await env.STATE_KV.get(IG_POSTS_SEEN_KV_KEY);
+    if (raw) {
+      try {
+        seen = JSON.parse(raw);
+      } catch {
+        seen = [];
+      }
+    }
+  }
+
+  posts.sort((a, b) => Number(a.taken_at || 0) - Number(b.taken_at || 0));
+
+  let pushed = 0;
+  let seeded = 0;
+  if (seedOnly || !seen.length) {
+    for (const p of posts) {
+      const pid = String(p.id || p.code || "");
+      if (pid && !seen.includes(pid)) {
+        seen.push(pid);
+        seeded += 1;
+      }
+    }
+  } else {
+    for (const p of posts) {
+      const pid = String(p.id || p.code || "");
+      if (!pid || seen.includes(pid)) continue;
+      const ok = await sendTelegramIgPost(env, p);
+      if (ok) {
+        seen.push(pid);
+        pushed += 1;
+      }
+    }
+  }
+
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(IG_POSTS_SEEN_KV_KEY, JSON.stringify(seen.slice(-MAX_SAVED_IG_POST_IDS)));
+  }
+
+  const summary = {
+    checkedAt: new Date().toISOString(),
+    ok: true,
+    totalFetched: posts.length,
+    seeded,
+    pushed,
+    usernames,
+  };
+  if (env.STATE_KV) await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
+  return summary;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/status") {
+      const raw = env.STATE_KV ? await env.STATE_KV.get(STATUS_KV_KEY) : null;
+      const storiesRaw = env.STATE_KV ? await env.STATE_KV.get(STORIES_STATUS_KV_KEY) : null;
+      const igPostsRaw = env.STATE_KV ? await env.STATE_KV.get(IG_POSTS_STATUS_KV_KEY) : null;
+      return Response.json({
+        feeds: raw ? JSON.parse(raw) : { message: "尚未執行過檢查" },
+        stories: storiesRaw ? JSON.parse(storiesRaw) : { message: "尚未執行過 Story 檢查" },
+        igPosts: igPostsRaw ? JSON.parse(igPostsRaw) : { message: "尚未執行過 IG 貼文檢查" },
+      });
+    }
+    if (url.pathname === "/run") {
+      const runAll = url.searchParams.get("all") === "1";
+      const summary = await runCheck(env, runAll);
+      return Response.json(summary);
+    }
+    if (url.pathname === "/stories") {
+      const seedOnly = url.searchParams.get("seed") === "1";
+      const summary = await runStoriesCheck(env, seedOnly);
+      return Response.json(summary);
+    }
+    if (url.pathname === "/ig-posts") {
+      const seedOnly = url.searchParams.get("seed") === "1";
+      const summary = await runIgPostsCheck(env, seedOnly);
+      return Response.json(summary);
+    }
+    return Response.json({
+      service: "raintree-sns-bot",
+      targetsCount: TARGETS.length,
+      batchSize: BATCH_SIZE,
+      igStoryUsers: Object.keys(IG_STORY_USERS),
+      endpoints: ["/status", "/run", "/run?all=1", "/stories", "/ig-posts"],
+    });
+  },
+
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        const summary = await runCheck(env);
+        logEvent("scheduled_done", {
+          cron: controller.cron,
+          okFeeds: summary.okFeeds,
+          totalFeeds: summary.totalFeeds,
+          sentCount: summary.sentCount,
+        });
+
+        // 透過 KV 時間戳精準每 90 分鐘同時檢查一次 IG Stories + IG 貼文
+        let lastRunMs = 0;
+        if (env.STATE_KV) {
+          const rawTs = await env.STATE_KV.get(STORIES_LAST_RUN_KV_KEY);
+          if (rawTs) lastRunMs = Number(rawTs) || 0;
+        }
+        if (Date.now() - lastRunMs >= STORIES_INTERVAL_MS) {
+          const storySummary = await runStoriesCheck(env, false);
+          logEvent("scheduled_stories_done", { cron: controller.cron, ...storySummary });
+          const postSummary = await runIgPostsCheck(env, false);
+          logEvent("scheduled_ig_posts_done", { cron: controller.cron, ...postSummary });
+        }
+      })(),
+    );
+  },
+};

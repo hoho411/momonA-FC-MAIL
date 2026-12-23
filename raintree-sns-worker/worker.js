@@ -130,8 +130,56 @@ const TARGETS = [
   { group: "Rain Tree", name: "吉川海未", tag: "吉川海未", platform: "tiktok", handle: "yoshikawa_umi" },
 ];
 
+const EVENT_LOGS_KV_KEY = "event_logs";
+const MAX_EVENT_LOGS = 100;
+let pendingLogs = [];
+
+function inferLogLevel(event) {
+  if (/error|failed|abort|missing|depleted/i.test(event)) return "error";
+  if (/fallback|warn|retry|skip/i.test(event)) return "warn";
+  return "info";
+}
+
 function logEvent(event, data = {}) {
-  console.log(JSON.stringify({ event, ...data }));
+  const now = new Date();
+  const hkMs = now.getTime() + 8 * 60 * 60 * 1000;
+  const d = new Date(hkMs);
+  const p = (n) => String(n).padStart(2, "0");
+  const hkTime = `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+  const entry = {
+    ts: now.toISOString(),
+    hkTime,
+    level: inferLogLevel(event),
+    event,
+    ...data,
+  };
+  console.log(JSON.stringify(entry));
+  pendingLogs.push(entry);
+  if (pendingLogs.length > MAX_EVENT_LOGS) {
+    pendingLogs = pendingLogs.slice(-MAX_EVENT_LOGS);
+  }
+}
+
+async function flushLogs(env) {
+  if (!env.STATE_KV || !pendingLogs.length) return;
+  const batch = pendingLogs;
+  pendingLogs = [];
+  try {
+    const raw = await env.STATE_KV.get(EVENT_LOGS_KV_KEY);
+    let existing = [];
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) existing = parsed;
+      } catch {
+        existing = [];
+      }
+    }
+    const merged = existing.concat(batch).slice(-MAX_EVENT_LOGS);
+    await env.STATE_KV.put(EVENT_LOGS_KV_KEY, JSON.stringify(merged));
+  } catch (err) {
+    console.log(JSON.stringify({ event: "flush_logs_error", error: String(err) }));
+  }
 }
 
 function sleep(ms) {
@@ -889,13 +937,30 @@ async function translateToZhTW(env, jpText) {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(30000),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        logEvent("gemini_translate_err", {
+          label: attempt.label,
+          status: res.status,
+          error: errBody.slice(0, 180).replace(/\s+/g, " "),
+        });
+        if (res.status === 402) {
+          logEvent("gemini_credits_depleted", { status: 402 });
+          return "";
+        }
+        if (res.status === 429) {
+          continue;
+        }
+        if (attempt.retrySleepMs > 0) await sleep(attempt.retrySleepMs);
+        continue;
+      }
       const data = await res.json();
       const out = extractInteractionText(data);
       if (out) {
         logEvent("gemini_translate_ok", { label: attempt.label });
         return out;
       }
+      logEvent("gemini_translate_empty", { label: attempt.label });
     } catch (err) {
       logEvent("gemini_translate_err", { label: attempt.label, error: String(err) });
       if (attempt.retrySleepMs > 0) await sleep(attempt.retrySleepMs);
@@ -1180,19 +1245,43 @@ export default {
         igPosts: igPostsRaw ? JSON.parse(igPostsRaw) : { message: "尚未執行過 IG 貼文檢查" },
       });
     }
+    if (url.pathname === "/logs") {
+      if (url.searchParams.get("clear") === "1" && env.STATE_KV) {
+        await env.STATE_KV.delete(EVENT_LOGS_KV_KEY);
+        return Response.json({ ok: true, cleared: true });
+      }
+      const raw = env.STATE_KV ? await env.STATE_KV.get(EVENT_LOGS_KV_KEY) : null;
+      let logs = [];
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) logs = parsed;
+        } catch {
+          logs = [];
+        }
+      }
+      const level = (url.searchParams.get("level") || "").toLowerCase();
+      if (level) logs = logs.filter((l) => l.level === level);
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), MAX_EVENT_LOGS);
+      const recent = logs.slice(-limit).reverse();
+      return Response.json({ totalStored: logs.length, returned: recent.length, logs: recent });
+    }
     if (url.pathname === "/run") {
       const runAll = url.searchParams.get("all") === "1";
       const summary = await runCheck(env, runAll);
+      await flushLogs(env);
       return Response.json(summary);
     }
     if (url.pathname === "/stories") {
       const seedOnly = url.searchParams.get("seed") === "1";
       const summary = await runStoriesCheck(env, seedOnly);
+      await flushLogs(env);
       return Response.json(summary);
     }
     if (url.pathname === "/ig-posts") {
       const seedOnly = url.searchParams.get("seed") === "1";
       const summary = await runIgPostsCheck(env, seedOnly);
+      await flushLogs(env);
       return Response.json(summary);
     }
     return Response.json({
@@ -1200,7 +1289,7 @@ export default {
       targetsCount: TARGETS.length,
       batchSize: BATCH_SIZE,
       igStoryUsers: Object.keys(IG_STORY_USERS),
-      endpoints: ["/status", "/run", "/run?all=1", "/stories", "/ig-posts"],
+      endpoints: ["/status", "/logs", "/logs?level=error", "/run", "/run?all=1", "/stories", "/ig-posts"],
     });
   },
 
@@ -1215,7 +1304,7 @@ export default {
           sentCount: summary.sentCount,
         });
 
-        // IG Stories（每 12 小時）與 IG 貼文（每 6 小時）各自獨立計時
+        // IG Stories（每 12 小時）與 IG 貼文（每 4.5 小時）各自獨立計時
         let lastStoriesMs = 0;
         let lastPostsMs = 0;
         if (env.STATE_KV) {
@@ -1234,6 +1323,7 @@ export default {
           const postSummary = await runIgPostsCheck(env, false);
           logEvent("scheduled_ig_posts_done", { cron: controller.cron, ...postSummary });
         }
+        await flushLogs(env);
       })(),
     );
   },

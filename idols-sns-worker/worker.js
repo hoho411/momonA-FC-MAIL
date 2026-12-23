@@ -626,7 +626,7 @@ async function runCheck(env) {
 
   for (let idx = 0; idx < activeTargets.length; idx++) {
     const target = activeTargets[idx];
-    if (idx > 0) await sleep(1200);
+    if (idx > 0) await sleep(3500);
     const meta = PLATFORM_META[target.platform];
     const route = meta.route(target.handle);
     const feedRes = await fetchFeedFromRssHub(bases, route);

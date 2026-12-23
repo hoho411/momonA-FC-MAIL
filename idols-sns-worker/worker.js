@@ -295,6 +295,40 @@ async function fetchFxTwitterMedia(link) {
   }
 }
 
+const MAX_VIDEO_UPLOAD_BYTES = 45 * 1024 * 1024; // 避開 Telegram Bot API 50 MB 上限
+
+async function fetchTikTokMedia(link) {
+  const cleanLink = String(link || "").trim();
+  if (!/tiktok\.com/i.test(cleanLink)) return null;
+  try {
+    const res = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(cleanLink)}`, {
+      headers: { "User-Agent": "IdolsSNSBot/1.0" },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      logEvent("tiktok_resolve_failed", { status: res.status, link: cleanLink });
+      return null;
+    }
+    const json = await res.json();
+    if (json?.code !== 0 || !json?.data) {
+      logEvent("tiktok_resolve_failed", { code: json?.code, msg: String(json?.msg || "").slice(0, 120), link: cleanLink });
+      return null;
+    }
+    const d = json.data;
+    if (Array.isArray(d.images) && d.images.length) {
+      const imgs = d.images.filter((u) => typeof u === "string" && u).slice(0, 10);
+      if (imgs.length) return imgs.map((url) => ({ type: "photo", url }));
+    }
+    if (typeof d.play === "string" && d.play) {
+      return [{ type: "video", url: d.play, size: Number(d.size || 0), id: String(d.id || "tiktok") }];
+    }
+    return null;
+  } catch (err) {
+    logEvent("tiktok_resolve_error", { link: cleanLink, error: String(err) });
+    return null;
+  }
+}
+
 async function sendSourceButtonReply(env, replyMarkup, replyToMessageId, text = "🔗 Source Link") {
   if (!replyMarkup) return true;
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
@@ -402,18 +436,23 @@ async function sendTelegram(env, item, target) {
   const fitsCaption = visibleLen <= 980;
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
 
-  // 優先使用 FxTwitter API 補齊 X 推文的所有原圖／影片；失敗則回退 RSSHub 抓到的所有圖片
+  // 優先使用 FxTwitter API 補齊 X 推文原圖／影片；TikTok 用 tikwm API 拎無水印 MP4／圖集
   let mediaItems = [];
   if (target.platform === "x" && item.link) {
     const fxMedia = await fetchFxTwitterMedia(item.link);
     if (fxMedia && fxMedia.length) {
       mediaItems = fxMedia;
     }
+  } else if (target.platform === "tiktok" && item.link) {
+    const ttMedia = await fetchTikTokMedia(item.link);
+    if (ttMedia && ttMedia.length) {
+      mediaItems = ttMedia;
+    }
   }
+  const rssImages = Array.isArray(item.images) && item.images.length
+    ? item.images
+    : (item.image ? [item.image] : []);
   if (!mediaItems.length) {
-    const rssImages = Array.isArray(item.images) && item.images.length
-      ? item.images
-      : (item.image ? [item.image] : []);
     mediaItems = rssImages.map((url) => ({ type: "photo", url }));
   }
 
@@ -434,13 +473,15 @@ async function sendTelegram(env, item, target) {
     const first = mediaItems[0];
     const isVideo = first.type === "video";
     const endpoint = isVideo ? "sendVideo" : "sendPhoto";
+    const captionForMedia = fitsCaption ? fullText : headerLines.join("\n");
     try {
       const payload = {
         chat_id: env.TG_CHAT_ID,
         [isVideo ? "video" : "photo"]: first.url,
-        caption: fitsCaption ? fullText : headerLines.join("\n"),
+        caption: captionForMedia,
         parse_mode: "HTML",
       };
+      if (isVideo) payload.supports_streaming = true;
       if (fitsCaption && replyMarkup) {
         payload.reply_markup = replyMarkup;
       }
@@ -459,6 +500,67 @@ async function sendTelegram(env, item, target) {
       logEvent("telegram_media_fallback_to_text", { status: r.status, type: first.type, description });
     } catch (err) {
       logEvent("telegram_media_error", { error: String(err), type: first.type });
+    }
+
+    // TikTok 等影片若 Telegram 直抓 URL 失敗，改由 Worker 代下載再 FormData 上傳（限 <= 45 MB）
+    if (isVideo && (!first.size || first.size <= MAX_VIDEO_UPLOAD_BYTES)) {
+      try {
+        const vRes = await fetch(first.url, {
+          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+          signal: AbortSignal.timeout(45000),
+        });
+        if (vRes.ok) {
+          const contentLen = Number(vRes.headers.get("content-length") || 0);
+          if (!contentLen || contentLen <= MAX_VIDEO_UPLOAD_BYTES) {
+            const buf = await vRes.arrayBuffer();
+            if (buf.byteLength > 0 && buf.byteLength <= MAX_VIDEO_UPLOAD_BYTES) {
+              const form = new FormData();
+              form.append("chat_id", env.TG_CHAT_ID);
+              form.append("caption", captionForMedia);
+              form.append("parse_mode", "HTML");
+              form.append("supports_streaming", "true");
+              if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
+              form.append("video", new Blob([buf], { type: "video/mp4" }), `${first.id || "video"}.mp4`);
+              const r = await fetch(`${apiBase}/sendVideo`, { method: "POST", body: form });
+              if (r.ok) {
+                logEvent("telegram_video_upload_ok", { bytes: buf.byteLength, platform: target.platform });
+                if (!fitsCaption) {
+                  return await sendLongTelegramText(env, extraText, replyMarkup);
+                }
+                return true;
+              }
+              const description = await readTelegramError(r);
+              logEvent("telegram_video_upload_failed", { status: r.status, description });
+            }
+          }
+        }
+      } catch (err) {
+        logEvent("telegram_video_upload_error", { error: String(err) });
+      }
+    }
+
+    // 影片完全失敗時，若 RSSHub 有縮圖就補送縮圖
+    if (isVideo && rssImages.length) {
+      try {
+        const payload = {
+          chat_id: env.TG_CHAT_ID,
+          photo: rssImages[0],
+          caption: captionForMedia,
+          parse_mode: "HTML",
+        };
+        if (fitsCaption && replyMarkup) payload.reply_markup = replyMarkup;
+        const r = await fetch(`${apiBase}/sendPhoto`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (r.ok) {
+          if (!fitsCaption) return await sendLongTelegramText(env, extraText, replyMarkup);
+          return true;
+        }
+      } catch (err) {
+        logEvent("telegram_video_thumb_fallback_error", { error: String(err) });
+      }
     }
   }
 

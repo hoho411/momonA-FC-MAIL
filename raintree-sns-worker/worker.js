@@ -10,7 +10,7 @@ const APIFY_POST_ACTOR = "sones~instagram-posts-scraper-lowcost";
 const IG_POSTS_STATUS_KV_KEY = "last_ig_posts_status";
 const IG_POSTS_SEEN_KV_KEY = "seen_ig_posts";
 const IG_POSTS_LAST_RUN_KV_KEY = "last_ig_posts_run_ms";
-const IG_POSTS_INTERVAL_MS = 6 * 60 * 60 * 1000; // IG 貼文獨立每 6 小時一次（合計約 $4.37/月）
+const IG_POSTS_INTERVAL_MS = 4.5 * 60 * 60 * 1000; // IG 貼文獨立每 4.5 小時一次（合計約 $4.78/月）
 const MAX_SAVED_IG_POST_IDS = 120;
 
 const BATCH_SIZE = 12;

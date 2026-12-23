@@ -916,12 +916,14 @@ async function sendTelegramStory(env, story) {
           form.append("video", new Blob([buf], { type: "video/mp4" }), `story_${story.id}.mp4`);
           const r = await fetch(`${apiBase}/sendVideo`, { method: "POST", body: form });
           if (r.ok) return true;
-          logEvent("tg_story_video_upload_failed", { status: r.status });
+          const description = await readTelegramError(r);
+          logEvent("tg_story_video_upload_failed", { status: r.status, description });
         } else {
           form.append("photo", new Blob([buf], { type: "image/jpeg" }), `story_${story.id}.jpg`);
           const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
           if (r.ok) return true;
-          logEvent("tg_story_photo_upload_failed", { status: r.status });
+          const description = await readTelegramError(r);
+          logEvent("tg_story_photo_upload_failed", { status: r.status, description });
         }
       }
     } catch (err) {
@@ -941,6 +943,8 @@ async function sendTelegramStory(env, story) {
         body: JSON.stringify(payload),
       });
       if (r.ok) return true;
+      const description = await readTelegramError(r);
+      logEvent("tg_story_url_fallback_failed", { status: r.status, type: isVideo ? "video" : "photo", description });
     } catch (err) {
       logEvent("tg_story_url_error", { error: String(err) });
     }
@@ -955,6 +959,10 @@ async function sendTelegramStory(env, story) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (!r.ok) {
+      const description = await readTelegramError(r);
+      logEvent("tg_story_text_failed", { status: r.status, description });
+    }
     return r.ok;
   } catch (err) {
     logEvent("tg_story_text_error", { error: String(err) });
@@ -964,6 +972,7 @@ async function sendTelegramStory(env, story) {
 
 async function runStoriesCheck(env, seedOnly = false) {
   if (!env.APIFY_TOKEN) {
+    logEvent("apify_stories_missing_token");
     return { ok: false, error: "缺少 APIFY_TOKEN Secret" };
   }
 
@@ -982,6 +991,7 @@ async function runStoriesCheck(env, seedOnly = false) {
     if (!res.ok) {
       const errText = await res.text();
       const summary = { checkedAt: new Date().toISOString(), ok: false, status: res.status, error: errText.slice(0, 300) };
+      logEvent("apify_stories_failed", { status: res.status, error: summary.error });
       if (env.STATE_KV) {
         await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
         await env.STATE_KV.put(STORIES_LAST_RUN_KV_KEY, String(Date.now()));
@@ -992,6 +1002,7 @@ async function runStoriesCheck(env, seedOnly = false) {
     if (!Array.isArray(stories)) stories = [];
   } catch (err) {
     const summary = { checkedAt: new Date().toISOString(), ok: false, error: String(err) };
+    logEvent("apify_stories_error", { error: summary.error });
     if (env.STATE_KV) {
       await env.STATE_KV.put(STORIES_STATUS_KV_KEY, JSON.stringify(summary));
       await env.STATE_KV.put(STORIES_LAST_RUN_KV_KEY, String(Date.now()));
@@ -1032,7 +1043,7 @@ async function runStoriesCheck(env, seedOnly = false) {
       if (ok) {
         seen.push(sid);
         pushed += 1;
-        const username = String(s.user?.username || s.username || "").toLowerCase();
+        const username = String(s.creator_username || s.user?.username || s.username || "").toLowerCase();
         const info = IG_STORY_USERS[username] || { name: username };
         logEvent("tg_pushed", {
           name: info.name,
@@ -1344,7 +1355,10 @@ async function sendTelegramIgPost(env, post) {
 }
 
 async function runIgPostsCheck(env, seedOnly = false) {
-  if (!env.APIFY_TOKEN) return { ok: false, error: "缺少 APIFY_TOKEN Secret" };
+  if (!env.APIFY_TOKEN) {
+    logEvent("apify_ig_posts_missing_token");
+    return { ok: false, error: "缺少 APIFY_TOKEN Secret" };
+  }
 
   const usernames = Object.keys(IG_STORY_USERS);
   let posts = [];
@@ -1361,6 +1375,7 @@ async function runIgPostsCheck(env, seedOnly = false) {
     if (!res.ok) {
       const errText = await res.text();
       const summary = { checkedAt: new Date().toISOString(), ok: false, status: res.status, error: errText.slice(0, 300) };
+      logEvent("apify_ig_posts_failed", { status: res.status, error: summary.error });
       if (env.STATE_KV) {
         await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
         await env.STATE_KV.put(IG_POSTS_LAST_RUN_KV_KEY, String(Date.now()));
@@ -1371,6 +1386,7 @@ async function runIgPostsCheck(env, seedOnly = false) {
     if (!Array.isArray(posts)) posts = [];
   } catch (err) {
     const summary = { checkedAt: new Date().toISOString(), ok: false, error: String(err) };
+    logEvent("apify_ig_posts_error", { error: summary.error });
     if (env.STATE_KV) {
       await env.STATE_KV.put(IG_POSTS_STATUS_KV_KEY, JSON.stringify(summary));
       await env.STATE_KV.put(IG_POSTS_LAST_RUN_KV_KEY, String(Date.now()));
@@ -1505,34 +1521,41 @@ export default {
   async scheduled(controller, env, ctx) {
     ctx.waitUntil(
       (async () => {
-        const summary = await runCheck(env);
-        logEvent("scheduled_done", {
-          cron: controller.cron,
-          okFeeds: summary.okFeeds,
-          totalFeeds: summary.totalFeeds,
-          sentCount: summary.sentCount,
-        });
+        try {
+          const summary = await runCheck(env);
+          logEvent("scheduled_done", {
+            cron: controller.cron,
+            okFeeds: summary.okFeeds,
+            totalFeeds: summary.totalFeeds,
+            retriedCount: summary.retriedCount,
+            retryQueueSize: summary.retryQueueSize,
+            sentCount: summary.sentCount,
+          });
 
-        // IG Stories（每 12 小時）與 IG 貼文（每 4.5 小時）各自獨立計時
-        let lastStoriesMs = 0;
-        let lastPostsMs = 0;
-        if (env.STATE_KV) {
-          const [rawStoriesTs, rawPostsTs] = await Promise.all([
-            env.STATE_KV.get(STORIES_LAST_RUN_KV_KEY),
-            env.STATE_KV.get(IG_POSTS_LAST_RUN_KV_KEY),
-          ]);
-          if (rawStoriesTs) lastStoriesMs = Number(rawStoriesTs) || 0;
-          if (rawPostsTs) lastPostsMs = Number(rawPostsTs) || 0;
+          // IG Stories（每 12 小時）與 IG 貼文（每 4.5 小時）各自獨立計時
+          let lastStoriesMs = 0;
+          let lastPostsMs = 0;
+          if (env.STATE_KV) {
+            const [rawStoriesTs, rawPostsTs] = await Promise.all([
+              env.STATE_KV.get(STORIES_LAST_RUN_KV_KEY),
+              env.STATE_KV.get(IG_POSTS_LAST_RUN_KV_KEY),
+            ]);
+            if (rawStoriesTs) lastStoriesMs = Number(rawStoriesTs) || 0;
+            if (rawPostsTs) lastPostsMs = Number(rawPostsTs) || 0;
+          }
+          if (Date.now() - lastStoriesMs >= STORIES_INTERVAL_MS) {
+            const { usernames: _u1, ...storySummary } = await runStoriesCheck(env, false);
+            logEvent("scheduled_stories_done", { cron: controller.cron, ...storySummary });
+          }
+          if (Date.now() - lastPostsMs >= IG_POSTS_INTERVAL_MS) {
+            const { usernames: _u2, ...postSummary } = await runIgPostsCheck(env, false);
+            logEvent("scheduled_ig_posts_done", { cron: controller.cron, ...postSummary });
+          }
+        } catch (err) {
+          logEvent("scheduled_fatal_error", { cron: controller.cron, error: String(err) });
+        } finally {
+          await flushLogs(env);
         }
-        if (Date.now() - lastStoriesMs >= STORIES_INTERVAL_MS) {
-          const storySummary = await runStoriesCheck(env, false);
-          logEvent("scheduled_stories_done", { cron: controller.cron, ...storySummary });
-        }
-        if (Date.now() - lastPostsMs >= IG_POSTS_INTERVAL_MS) {
-          const postSummary = await runIgPostsCheck(env, false);
-          logEvent("scheduled_ig_posts_done", { cron: controller.cron, ...postSummary });
-        }
-        await flushLogs(env);
       })(),
     );
   },

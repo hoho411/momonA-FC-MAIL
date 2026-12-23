@@ -4,7 +4,7 @@ const STATUS_KV_KEY = "last_status";
 const STORIES_STATUS_KV_KEY = "last_stories_status";
 const STORIES_SEEN_KV_KEY = "seen_ig_stories";
 const STORIES_LAST_RUN_KV_KEY = "last_stories_run_ms";
-const STORIES_INTERVAL_MS = 90 * 60 * 1000; // 每 90 分鐘一次
+const STORIES_INTERVAL_MS = 12 * 60 * 60 * 1000; // 每 12 小時一次（方案 1：約 $0.50/月，與 raintree-sns-bot 合計約 $4.43/月）
 const APIFY_STORY_ACTOR = "data-slayer~instagram-stories-scraper";
 const APIFY_POST_ACTOR = "sones~instagram-posts-scraper-lowcost";
 const IG_POSTS_STATUS_KV_KEY = "last_ig_posts_status";
@@ -12,9 +12,6 @@ const IG_POSTS_SEEN_KV_KEY = "seen_ig_posts";
 const MAX_SAVED_IG_POST_IDS = 120;
 
 const IG_STORY_USERS = {
-  ayase_kotori_: { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり" },
-  endo_rino: { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃" },
-  suzuno_mio: { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお" },
   "momona.1012": { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな" },
 };
 
@@ -25,21 +22,7 @@ const PLATFORM_META = {
 };
 
 const TARGETS = [
-  // Rain Tree
-  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "x", handle: "ayase_kotori_" },
-  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "instagram", handle: "ayase_kotori_" },
-  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "tiktok", handle: "chimakotori" },
-
-  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "x", handle: "endo_rino_" },
-  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "instagram", handle: "endo_rino" },
-  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "tiktok", handle: "endo_rino" },
-
-  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "x", handle: "suzuno_mio" },
-  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "instagram", handle: "suzuno_mio" },
-  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "tiktok", handle: "raintree_mio_0129" },
-  { group: "Rain Tree", name: "姉を自慢してみるなど。（鈴野みお）", tag: "鈴野みお", platform: "tiktok", handle: "jimannoanetati" },
-
-  // 高嶺のなでしこ
+  // 高嶺のなでしこ（Rain Tree 成員已獨立搬至 raintree-sns-bot）
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "x", handle: "momonamatsumoto" },
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "instagram", handle: "momona.1012" },
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "tiktok", handle: "momona.1012" },
@@ -981,7 +964,7 @@ async function runIgPostsCheck(env, seedOnly = false) {
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ usernames, resultsLimit: 2 }),
+        body: JSON.stringify({ usernames, resultsLimit: 1 }),
         signal: AbortSignal.timeout(90000),
       },
     );

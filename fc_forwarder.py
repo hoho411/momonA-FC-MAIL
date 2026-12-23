@@ -28,10 +28,9 @@ HK_TZ = timezone(timedelta(hours=8))
 
 # (model_name, generation_config, retry_sleep_seconds_on_failure, label)
 TRANSLATION_ATTEMPTS = [
-    ("gemini-4-hydrogen", {"thinking_level": "low"}, 3, "gemini-4-hydrogen (第 1 次)"),
-    ("gemini-4-hydrogen", {"thinking_level": "low"}, 0, "gemini-4-hydrogen (第 2 次重試)"),
     ("gemini-3.5-flash-lite", None, 0, "gemini-3.5-flash-lite"),
     ("gemini-3.1-flash-lite", None, 0, "gemini-3.1-flash-lite"),
+    ("gemini-4-hydrogen", {"thinking_level": "low"}, 0, "gemini-4-hydrogen (fallback)"),
 ]
 
 try:

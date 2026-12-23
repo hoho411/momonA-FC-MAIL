@@ -8,10 +8,9 @@ const KV_SENT_IDS_KEY = "sent_ids";
 const KV_REFRESH_TOKEN_KEY = "fc_refresh_token";
 
 const TRANSLATION_ATTEMPTS = [
-  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 3000, label: "gemini-4-hydrogen (第 1 次)" },
-  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 0, label: "gemini-4-hydrogen (第 2 次重試)" },
   { model: "gemini-3.5-flash-lite", generationConfig: null, retrySleepMs: 0, label: "gemini-3.5-flash-lite" },
   { model: "gemini-3.1-flash-lite", generationConfig: null, retrySleepMs: 0, label: "gemini-3.1-flash-lite" },
+  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 0, label: "gemini-4-hydrogen (fallback)" },
 ];
 
 const AUTH_HEADERS = {
@@ -312,6 +311,10 @@ async function translateMailWithGemini(env, title, body) {
 
       if (!res.ok) {
         const errText = await res.text();
+        if (res.status === 402) {
+          logEvent("gemini_credits_depleted", { status: 402, label: attempt.label });
+          return ["(翻譯額度已用盡)", "(翻譯額度已用盡)"];
+        }
         throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
       }
 

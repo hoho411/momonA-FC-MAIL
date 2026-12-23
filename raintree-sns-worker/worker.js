@@ -15,6 +15,7 @@ const MAX_SAVED_IG_POST_IDS = 120;
 
 const BATCH_SIZE = 5;
 const CURSOR_KV_KEY = "feed_cursor";
+const RETRY_QUEUE_KV_KEY = "feed_retry_queue";
 
 const IG_STORY_USERS = {
   raintree_rt: { group: "Rain Tree", name: "Rain Tree（公式）", tag: "RainTree" },
@@ -135,7 +136,7 @@ const MAX_EVENT_LOGS = 100;
 let pendingLogs = [];
 
 function inferLogLevel(event) {
-  if (/error|failed|abort|missing|depleted/i.test(event)) return "error";
+  if (/err(or)?|failed|abort|missing|depleted/i.test(event)) return "error";
   if (/fallback|warn|retry|skip/i.test(event)) return "warn";
   return "info";
 }
@@ -187,7 +188,7 @@ function sleep(ms) {
 }
 
 function getRssHubBases(env) {
-  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.ktachibana.party,https://rsshub.rssforever.com,https://rsshub.app";
+  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.ktachibana.party";
   return raw
     .split(",")
     .map((s) => s.trim().replace(/\/+$/, ""))
@@ -420,6 +421,18 @@ async function sendSourceButtonReply(env, replyMarkup, replyToMessageId, text = 
   }
 }
 
+async function readTelegramError(res) {
+  const raw = await res.text().catch(() => "");
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.description) return String(parsed.description).slice(0, 200);
+  } catch {
+    // non-JSON response
+  }
+  return raw.slice(0, 200).replace(/\s+/g, " ");
+}
+
 async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, replyMarkup) {
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
   const media = mediaItems.slice(0, 10).map((m, idx) => {
@@ -441,7 +454,8 @@ async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, reply
       body: JSON.stringify({ chat_id: env.TG_CHAT_ID, media }),
     });
     if (!r.ok) {
-      logEvent("telegram_mediagroup_failed", { status: r.status });
+      const description = await readTelegramError(r);
+      logEvent("telegram_mediagroup_failed", { status: r.status, description });
       return { ok: false, firstMessageId: null };
     }
     const data = await r.json().catch(() => null);
@@ -542,7 +556,8 @@ async function sendTelegram(env, item, target) {
         }
         return true;
       }
-      logEvent("telegram_media_fallback_to_text", { status: r.status, type: first.type });
+      const description = await readTelegramError(r);
+      logEvent("telegram_media_fallback_to_text", { status: r.status, type: first.type, description });
     } catch (err) {
       logEvent("telegram_media_error", { error: String(err), type: first.type });
     }
@@ -559,6 +574,10 @@ async function runCheck(env, runAll = false) {
   let activeTargets = allTargets;
   let startIdx = 0;
   let nextCursor = 0;
+  let retryQueue = [];
+  let retriedCount = 0;
+  const targetByKey = new Map(allTargets.map((t) => [`${t.platform}:${t.handle}`, t]));
+
   if (!runAll && allTargets.length > BATCH_SIZE) {
     if (env.STATE_KV) {
       const rawCursor = await env.STATE_KV.get(CURSOR_KV_KEY);
@@ -566,9 +585,47 @@ async function runCheck(env, runAll = false) {
       if (!Number.isFinite(startIdx) || startIdx < 0 || startIdx >= allTargets.length) {
         startIdx = 0;
       }
+      const rawRetry = await env.STATE_KV.get(RETRY_QUEUE_KV_KEY);
+      if (rawRetry) {
+        try {
+          const parsed = JSON.parse(rawRetry);
+          if (Array.isArray(parsed)) retryQueue = parsed.filter((k) => typeof k === "string" && targetByKey.has(k));
+        } catch {
+          retryQueue = [];
+        }
+      }
     }
-    activeTargets = allTargets.slice(startIdx, startIdx + BATCH_SIZE);
-    nextCursor = startIdx + BATCH_SIZE >= allTargets.length ? 0 : startIdx + BATCH_SIZE;
+
+    // 每批最多優先補試 2 個上一批失敗嘅 feed，總數嚴格維持 BATCH_SIZE = 5
+    const retryBatch = [];
+    const seenBatchKeys = new Set();
+    while (retryQueue.length && retryBatch.length < Math.min(2, BATCH_SIZE)) {
+      const k = retryQueue.shift();
+      if (!k || seenBatchKeys.has(k)) continue;
+      const t = targetByKey.get(k);
+      if (t) {
+        retryBatch.push({ ...t, _retried: true });
+        seenBatchKeys.add(k);
+      }
+    }
+    retriedCount = retryBatch.length;
+
+    const normalSlots = Math.max(0, BATCH_SIZE - retryBatch.length);
+    const normalBatch = [];
+    let cursor = startIdx;
+    let scanned = 0;
+    while (normalBatch.length < normalSlots && scanned < allTargets.length) {
+      const candidate = allTargets[cursor];
+      const ck = `${candidate.platform}:${candidate.handle}`;
+      cursor = (cursor + 1) % allTargets.length;
+      scanned += 1;
+      if (!seenBatchKeys.has(ck)) {
+        normalBatch.push(candidate);
+        seenBatchKeys.add(ck);
+      }
+    }
+    activeTargets = [...retryBatch, ...normalBatch];
+    nextCursor = cursor;
     if (env.STATE_KV) {
       await env.STATE_KV.put(CURSOR_KV_KEY, String(nextCursor));
     }
@@ -576,6 +633,7 @@ async function runCheck(env, runAll = false) {
 
   const results = [];
   let sentCount = 0;
+  const newlyFailedKeys = [];
 
   for (let idx = 0; idx < activeTargets.length; idx++) {
     const target = activeTargets[idx];
@@ -585,8 +643,13 @@ async function runCheck(env, runAll = false) {
     const feedRes = await fetchFeedFromRssHub(bases, route);
 
     if (!feedRes.ok) {
+      const tk = `${target.platform}:${target.handle}`;
+      if (!runAll && !target._retried && !retryQueue.includes(tk) && !newlyFailedKeys.includes(tk)) {
+        newlyFailedKeys.push(tk);
+      }
       logEvent("feed_fetch_failed", {
         target: `${target.name}/${target.platform}`,
+        retried: Boolean(target._retried),
         errors: feedRes.errors,
       });
       results.push({
@@ -594,6 +657,7 @@ async function runCheck(env, runAll = false) {
         platform: target.platform,
         handle: target.handle,
         ok: false,
+        retried: Boolean(target._retried),
         errors: feedRes.errors,
       });
       continue;
@@ -650,6 +714,12 @@ async function runCheck(env, runAll = false) {
         seen.unshift(item.id);
         pushed += 1;
         sentCount += 1;
+        logEvent("tg_pushed", {
+          name: target.name,
+          platform: target.platform,
+          handle: target.handle,
+          id: item.id,
+        });
         if (env.STATE_KV) {
           await env.STATE_KV.put(key, JSON.stringify(seen.slice(0, MAX_SAVED_IDS)));
         }
@@ -662,14 +732,22 @@ async function runCheck(env, runAll = false) {
       handle: target.handle,
       ok: true,
       source: feedRes.base,
+      retried: Boolean(target._retried),
       pushed,
     });
+  }
+
+  const nextRetryQueue = [...retryQueue, ...newlyFailedKeys].slice(0, 10);
+  if (!runAll && env.STATE_KV) {
+    await env.STATE_KV.put(RETRY_QUEUE_KV_KEY, JSON.stringify(nextRetryQueue));
   }
 
   const summary = {
     checkedAt: new Date().toISOString(),
     batchStart: startIdx,
     nextCursor,
+    retriedCount,
+    retryQueueSize: nextRetryQueue.length,
     allFeedsCount: allTargets.length,
     totalFeeds: activeTargets.length,
     okFeeds: results.filter((r) => r.ok).length,
@@ -852,6 +930,14 @@ async function runStoriesCheck(env, seedOnly = false) {
       if (ok) {
         seen.push(sid);
         pushed += 1;
+        const username = String(s.user?.username || s.username || "").toLowerCase();
+        const info = IG_STORY_USERS[username] || { name: username };
+        logEvent("tg_pushed", {
+          name: info.name,
+          platform: "ig_story",
+          handle: username,
+          id: sid,
+        });
       }
     }
   }
@@ -876,10 +962,9 @@ async function runStoriesCheck(env, seedOnly = false) {
 }
 
 const TRANSLATION_ATTEMPTS = [
-  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 2500, label: "gemini-4-hydrogen (第 1 次)" },
-  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 0, label: "gemini-4-hydrogen (第 2 次重試)" },
   { model: "gemini-3.5-flash-lite", generationConfig: null, retrySleepMs: 0, label: "gemini-3.5-flash-lite" },
   { model: "gemini-3.1-flash-lite", generationConfig: null, retrySleepMs: 0, label: "gemini-3.1-flash-lite" },
+  { model: "gemini-4-hydrogen", generationConfig: { thinking_level: "low" }, retrySleepMs: 0, label: "gemini-4-hydrogen (fallback)" },
 ];
 
 function extractInteractionText(data) {
@@ -1021,7 +1106,11 @@ async function sendLongTelegramText(env, text, replyMarkup, replyToMessageId) {
           body: JSON.stringify(plainPayload),
         });
       }
-      if (!r.ok) allOk = false;
+      if (!r.ok) {
+        const description = await readTelegramError(r);
+        logEvent("telegram_long_text_failed", { status: r.status, description });
+        allOk = false;
+      }
     } catch (err) {
       logEvent("telegram_long_text_error", { error: String(err) });
       allOk = false;
@@ -1081,13 +1170,13 @@ async function sendTelegramIgPost(env, post) {
 
   if (imgUrls.length >= 2) {
     const mediaItems = imgUrls.map((url) => ({ type: "photo", url }));
-    const mg = await sendTelegramMediaGroup(
-      env,
-      mediaItems,
-      fitsCaption ? fullText : headerLines.join("\n"),
-      fitsCaption ? "" : extraText,
-      replyMarkup,
-    );
+    const sourceHtmlLink = fitsCaption ? buildSourceHtmlLink(postUrl) : "";
+    const groupCaption = fitsCaption
+      ? (sourceHtmlLink ? `${fullText}\n\n${sourceHtmlLink}` : fullText)
+      : headerLines.join("\n");
+    const groupExtra = fitsCaption ? "" : extraText;
+    const groupReplyMarkup = sourceHtmlLink ? undefined : replyMarkup;
+    const mg = await sendTelegramMediaGroup(env, mediaItems, groupCaption, groupExtra, groupReplyMarkup);
     if (mg.ok) return true;
   }
 
@@ -1108,7 +1197,12 @@ async function sendTelegramIgPost(env, post) {
         if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
         form.append("photo", new Blob([buf], { type: "image/jpeg" }), `post_${post.code || "ig"}.jpg`);
         const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
-        if (r.ok) photoSent = true;
+        if (r.ok) {
+          photoSent = true;
+        } else {
+          const description = await readTelegramError(r);
+          logEvent("tg_ig_post_upload_failed", { status: r.status, description });
+        }
       }
     } catch (err) {
       logEvent("tg_ig_post_download_error", { error: String(err) });
@@ -1128,7 +1222,12 @@ async function sendTelegramIgPost(env, post) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        if (r.ok) photoSent = true;
+        if (r.ok) {
+          photoSent = true;
+        } else {
+          const description = await readTelegramError(r);
+          logEvent("tg_ig_post_url_failed", { status: r.status, description });
+        }
       } catch (err) {
         logEvent("tg_ig_post_url_error", { error: String(err) });
       }
@@ -1209,6 +1308,14 @@ async function runIgPostsCheck(env, seedOnly = false) {
       if (ok) {
         seen.push(pid);
         pushed += 1;
+        const username = String(p.scraped_username || p.user?.username || "").toLowerCase();
+        const info = IG_STORY_USERS[username] || { name: username };
+        logEvent("tg_pushed", {
+          name: info.name,
+          platform: "ig_post",
+          handle: username,
+          id: pid,
+        });
       }
     }
   }

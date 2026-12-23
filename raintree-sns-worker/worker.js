@@ -1145,13 +1145,26 @@ function extractInteractionText(data) {
   return "";
 }
 
+function isUntranslatedJapanese(src, out) {
+  const s = String(src || "").replace(/\s+/g, "");
+  const o = String(out || "").replace(/\s+/g, "");
+  if (!s || !o) return false;
+  if (o === s) return true;
+  const kanaRe = /[\u3040-\u30ff]/g;
+  const srcKana = (s.match(kanaRe) || []).length;
+  if (srcKana < 12) return false;
+  const outKana = (o.match(kanaRe) || []).length;
+  return outKana / srcKana >= 0.7;
+}
+
 async function translateToZhTW(env, jpText) {
   const clean = String(jpText || "").trim();
   if (!clean || !env.GEMINI_API_KEY) return "";
 
   const sysInst =
     "你是專業的日本偶像 SNS 翻譯員。" +
-    "請將以下日文貼文自然流暢地翻譯成繁體中文，保留原本的可愛語氣、表情符號、換行與 #hashtag。" +
+    "請將以下日文貼文（包括任何引用推文內容）自然流暢地翻譯成繁體中文，保留原本的可愛語氣、表情符號、換行與 #hashtag。" +
+    "務必把日文翻譯成繁體中文，絕對不要原樣輸出日文。" +
     "只輸出翻譯後的繁體中文內容，不要附加任何額外解釋。";
 
   for (const attempt of TRANSLATION_ATTEMPTS) {
@@ -1193,6 +1206,10 @@ async function translateToZhTW(env, jpText) {
       const data = await res.json();
       const out = extractInteractionText(data);
       if (out) {
+        if (isUntranslatedJapanese(clean, out)) {
+          logEvent("gemini_translate_fallback_untranslated", { label: attempt.label });
+          continue;
+        }
         logEvent("gemini_translate_ok", { label: attempt.label });
         return out;
       }

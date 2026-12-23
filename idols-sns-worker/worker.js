@@ -551,6 +551,44 @@ async function sendTelegram(env, item, target) {
       }
     }
 
+    // 單張圖片若 Telegram 直抓 URL 失敗（例如 400 failed to get HTTP URL content），改由 Worker 代下載再 FormData 上傳（限 <= 10 MB）
+    if (!isVideo) {
+      try {
+        const pRes = await fetch(first.url, {
+          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+          signal: AbortSignal.timeout(25000),
+        });
+        if (pRes.ok) {
+          const contentLen = Number(pRes.headers.get("content-length") || 0);
+          if (!contentLen || contentLen <= 10 * 1024 * 1024) {
+            const buf = await pRes.arrayBuffer();
+            if (buf.byteLength > 0 && buf.byteLength <= 10 * 1024 * 1024) {
+              const mime = (pRes.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+              const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
+              const form = new FormData();
+              form.append("chat_id", env.TG_CHAT_ID);
+              form.append("caption", captionForMedia);
+              form.append("parse_mode", "HTML");
+              if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
+              form.append("photo", new Blob([buf], { type: mime }), `photo.${ext}`);
+              const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
+              if (r.ok) {
+                logEvent("telegram_photo_upload_ok", { bytes: buf.byteLength, platform: target.platform });
+                if (!fitsCaption) {
+                  return await sendLongTelegramText(env, extraText, replyMarkup);
+                }
+                return true;
+              }
+              const description = await readTelegramError(r);
+              logEvent("telegram_photo_upload_failed", { status: r.status, description });
+            }
+          }
+        }
+      } catch (err) {
+        logEvent("telegram_photo_upload_error", { error: String(err) });
+      }
+    }
+
     // 影片完全失敗時，若 RSSHub 有縮圖就補送縮圖
     if (isVideo && rssImages.length) {
       try {

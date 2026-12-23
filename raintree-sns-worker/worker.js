@@ -4,7 +4,7 @@ const STATUS_KV_KEY = "last_status";
 const STORIES_STATUS_KV_KEY = "last_stories_status";
 const STORIES_SEEN_KV_KEY = "seen_ig_stories";
 const STORIES_LAST_RUN_KV_KEY = "last_stories_run_ms";
-const STORIES_INTERVAL_MS = 90 * 60 * 1000; // 每 90 分鐘一次
+const STORIES_INTERVAL_MS = 12 * 60 * 60 * 1000; // 每 12 小時一次（省 Apify 免費 $5 額度，不漏 24h Story）
 const APIFY_STORY_ACTOR = "data-slayer~instagram-stories-scraper";
 const APIFY_POST_ACTOR = "sones~instagram-posts-scraper-lowcost";
 const IG_POSTS_STATUS_KV_KEY = "last_ig_posts_status";
@@ -1086,7 +1086,7 @@ async function runIgPostsCheck(env, seedOnly = false) {
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ usernames, resultsLimit: 2 }),
+        body: JSON.stringify({ usernames, resultsLimit: 1 }),
         signal: AbortSignal.timeout(90000),
       },
     );

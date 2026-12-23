@@ -13,7 +13,7 @@ const IG_POSTS_LAST_RUN_KV_KEY = "last_ig_posts_run_ms";
 const IG_POSTS_INTERVAL_MS = 4.5 * 60 * 60 * 1000; // IG 貼文獨立每 4.5 小時一次（合計約 $4.78/月）
 const MAX_SAVED_IG_POST_IDS = 120;
 
-const BATCH_SIZE = 12;
+const BATCH_SIZE = 5;
 const CURSOR_KV_KEY = "feed_cursor";
 
 const IG_STORY_USERS = {

@@ -248,6 +248,18 @@ def extract_inline_images(raw_html):
     return imgs
 
 
+def extract_embedded_videos(raw_html):
+    if not raw_html:
+        return []
+    soup = BeautifulSoup(raw_html, "html.parser")
+    videos = []
+    for tag in soup.find_all(["iframe", "video", "source"]):
+        src = (tag.get("src") or "").strip()
+        if src and src not in videos:
+            videos.append(src)
+    return videos
+
+
 def download_image(image_rel, bearer_token):
     if image_rel.startswith(("http://", "https://")):
         candidate_urls = [image_rel]
@@ -426,6 +438,14 @@ def check_momona_mail():
         for inline_img in extract_inline_images(raw_body01) + extract_inline_images(raw_body02):
             if inline_img not in image_rels:
                 image_rels.append(inline_img)
+        embedded_videos = []
+        for v_url in extract_embedded_videos(raw_body01) + extract_embedded_videos(raw_body02):
+            if v_url not in embedded_videos:
+                embedded_videos.append(v_url)
+        if mail_data.get("videoId"):
+            vimeo_url = f"https://player.vimeo.com/video/{mail_data.get('videoId')}"
+            if vimeo_url not in embedded_videos:
+                embedded_videos.insert(0, vimeo_url)
 
         sender_id = mail_data.get("sendingOfficialUserId") or item.get("sendingOfficialUserId")
         sender_name = official_users.get(sender_id) or "松本ももな"
@@ -433,9 +453,11 @@ def check_momona_mail():
         hk_time_str = format_hk_time(raw_date)
 
         media_debug = {k: mail_data.get(k) for k in ("image01", "image02", "image03", "image04", "videoId") if mail_data.get(k)}
+        if embedded_videos:
+            media_debug["embedded_videos"] = embedded_videos
         print(f"--> 處理新信件: ID={notification_id}, 發送者={sender_name}, 時間={hk_time_str}, 媒體欄位={media_debug}")
 
-        if not raw_title and not body and not image_rels and not mail_data.get("videoId"):
+        if not raw_title and not body and not image_rels and not embedded_videos:
             print(f"⚠️ 信件 {notification_id} 標題、內文及媒體皆為空，保留狀態不寫入 last_id.txt，待下次重試。")
             notify_error(
                 f"偵測到新 FC Mail 內容為空（{hk_time_str or notification_id}）。\n"
@@ -461,8 +483,8 @@ def check_momona_mail():
             "✨ [繁中翻譯]",
             trans_body,
         ]
-        if mail_data.get("videoId"):
-            msg_parts.append(f"🎬 影片：https://player.vimeo.com/video/{mail_data.get('videoId')}")
+        for v_url in embedded_videos:
+            msg_parts.append(f"🎬 影片：{v_url}")
 
         if not send_telegram_message("\n\n".join(msg_parts)):
             print(f"❌ 信件 {notification_id} 發送至 Telegram 失敗，保留狀態待下次重試。")

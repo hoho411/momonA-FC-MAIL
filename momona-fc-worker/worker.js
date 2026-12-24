@@ -102,6 +102,20 @@ function extractInlineImages(rawHtml) {
   return imgs;
 }
 
+function extractEmbeddedVideos(rawHtml) {
+  if (!rawHtml) return [];
+  const videos = [];
+  const regex = /<(?:iframe|video|source)[^>]+src=["']([^"']+)["']/gi;
+  let match;
+  while ((match = regex.exec(String(rawHtml))) !== null) {
+    const src = decodeHtmlEntities(match[1].trim());
+    if (src && !videos.includes(src)) {
+      videos.push(src);
+    }
+  }
+  return videos;
+}
+
 async function sendTelegramMessage(env, message) {
   if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
     logEvent("telegram_missing_env");
@@ -528,13 +542,18 @@ async function checkMomonaMail(env) {
     for (const inlineImg of [...extractInlineImages(rawBody01), ...extractInlineImages(rawBody02)]) {
       if (!imageRels.includes(inlineImg)) imageRels.push(inlineImg);
     }
+    const embeddedVideos = [...extractEmbeddedVideos(rawBody01), ...extractEmbeddedVideos(rawBody02)];
+    if (mailData.videoId) {
+      const vimeoUrl = `https://player.vimeo.com/video/${mailData.videoId}`;
+      if (!embeddedVideos.includes(vimeoUrl)) embeddedVideos.unshift(vimeoUrl);
+    }
 
     const senderId = mailData.sendingOfficialUserId || item.sendingOfficialUserId;
     const senderName = officialUsers[senderId] || "松本ももな";
     const rawDate = mailData.releaseDate || item.releaseDate || mailData.createDate || item.createDate;
     const hkTimeStr = formatHkTime(rawDate);
 
-    if (!rawTitle && !body && !imageRels.length && !mailData.videoId) {
+    if (!rawTitle && !body && !imageRels.length && !embeddedVideos.length) {
       logEvent("empty_mail_tos_suspected", { notificationId, hkTimeStr });
       const alertKey = "empty_mail_alerted_at";
       const lastAlertRaw = env.STATE_KV ? await env.STATE_KV.get(alertKey) : null;
@@ -570,8 +589,8 @@ async function checkMomonaMail(env) {
       "✨ [繁中翻譯]",
       transBody,
     ];
-    if (mailData.videoId) {
-      msgParts.push(`🎬 影片：https://player.vimeo.com/video/${mailData.videoId}`);
+    for (const vUrl of embeddedVideos) {
+      msgParts.push(`🎬 影片：${vUrl}`);
     }
 
     const sentOk = await sendTelegramMessage(env, msgParts.join("\n\n"));

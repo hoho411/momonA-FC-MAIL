@@ -76,6 +76,14 @@ async function flushLogs(env) {
   if (!env.STATE_KV || !pendingLogs.length) return;
   const batch = pendingLogs;
   pendingLogs = [];
+  // 靜默無錯且無推送的排程結果只寫 console.log，唔寫 KV（節省每日 1,000 次免費寫入額度）
+  const hasNotableEvent = batch.some(
+    (e) =>
+      e.event !== "scheduled_done" ||
+      Number(e.sentCount || 0) > 0 ||
+      Number(e.okFeeds || 0) < Number(e.totalFeeds || 0),
+  );
+  if (!hasNotableEvent) return;
   try {
     const raw = await env.STATE_KV.get(EVENT_LOGS_KV_KEY);
     let existing = [];
@@ -729,7 +737,24 @@ async function runCheck(env) {
   };
 
   if (env.STATE_KV) {
-    await env.STATE_KV.put(STATUS_KV_KEY, JSON.stringify(summary));
+    let shouldWriteStatus = sentCount > 0 || summary.okFeeds < summary.totalFeeds;
+    if (!shouldWriteStatus) {
+      const prevRaw = await env.STATE_KV.get(STATUS_KV_KEY);
+      if (!prevRaw) {
+        shouldWriteStatus = true;
+      } else {
+        try {
+          const prev = JSON.parse(prevRaw);
+          const prevMs = Date.parse(prev?.checkedAt || "") || 0;
+          if (Date.now() - prevMs >= 60 * 60 * 1000) shouldWriteStatus = true;
+        } catch {
+          shouldWriteStatus = true;
+        }
+      }
+    }
+    if (shouldWriteStatus) {
+      await env.STATE_KV.put(STATUS_KV_KEY, JSON.stringify(summary));
+    }
   }
   return summary;
 }

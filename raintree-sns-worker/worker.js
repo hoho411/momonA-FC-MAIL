@@ -165,6 +165,14 @@ async function flushLogs(env) {
   if (!env.STATE_KV || !pendingLogs.length) return;
   const batch = pendingLogs;
   pendingLogs = [];
+  // 靜默無錯且無推送的排程結果只寫 console.log，唔寫 KV（節省每日 1,000 次免費寫入額度）
+  const hasNotableEvent = batch.some(
+    (e) =>
+      e.event !== "scheduled_done" ||
+      Number(e.sentCount || 0) > 0 ||
+      Number(e.okFeeds || 0) < Number(e.totalFeeds || 0),
+  );
+  if (!hasNotableEvent) return;
   try {
     const raw = await env.STATE_KV.get(EVENT_LOGS_KV_KEY);
     let existing = [];
@@ -720,18 +728,35 @@ async function runCheck(env, runAll = false) {
 
   if (!runAll && allTargets.length > BATCH_SIZE) {
     if (env.STATE_KV) {
-      const rawCursor = await env.STATE_KV.get(CURSOR_KV_KEY);
-      startIdx = Number.parseInt(rawCursor || "0", 10);
+      let prevStatus = null;
+      const rawStatus = await env.STATE_KV.get(STATUS_KV_KEY);
+      if (rawStatus) {
+        try {
+          prevStatus = JSON.parse(rawStatus);
+        } catch {
+          prevStatus = null;
+        }
+      }
+      if (prevStatus && Number.isFinite(Number(prevStatus.nextCursor))) {
+        startIdx = Number(prevStatus.nextCursor);
+      } else {
+        const rawCursor = await env.STATE_KV.get(CURSOR_KV_KEY);
+        startIdx = Number.parseInt(rawCursor || "0", 10);
+      }
       if (!Number.isFinite(startIdx) || startIdx < 0 || startIdx >= allTargets.length) {
         startIdx = 0;
       }
-      const rawRetry = await env.STATE_KV.get(RETRY_QUEUE_KV_KEY);
-      if (rawRetry) {
-        try {
-          const parsed = JSON.parse(rawRetry);
-          if (Array.isArray(parsed)) retryQueue = parsed.filter((k) => typeof k === "string" && targetByKey.has(k));
-        } catch {
-          retryQueue = [];
+      if (prevStatus && Array.isArray(prevStatus.retryQueue)) {
+        retryQueue = prevStatus.retryQueue.filter((k) => typeof k === "string" && targetByKey.has(k));
+      } else {
+        const rawRetry = await env.STATE_KV.get(RETRY_QUEUE_KV_KEY);
+        if (rawRetry) {
+          try {
+            const parsed = JSON.parse(rawRetry);
+            if (Array.isArray(parsed)) retryQueue = parsed.filter((k) => typeof k === "string" && targetByKey.has(k));
+          } catch {
+            retryQueue = [];
+          }
         }
       }
     }
@@ -766,9 +791,6 @@ async function runCheck(env, runAll = false) {
     }
     activeTargets = [...retryBatch, ...normalBatch];
     nextCursor = cursor;
-    if (env.STATE_KV) {
-      await env.STATE_KV.put(CURSOR_KV_KEY, String(nextCursor));
-    }
   }
 
   const results = [];
@@ -878,9 +900,6 @@ async function runCheck(env, runAll = false) {
   }
 
   const nextRetryQueue = [...retryQueue, ...newlyFailedKeys].slice(0, 10);
-  if (!runAll && env.STATE_KV) {
-    await env.STATE_KV.put(RETRY_QUEUE_KV_KEY, JSON.stringify(nextRetryQueue));
-  }
 
   const summary = {
     checkedAt: new Date().toISOString(),
@@ -888,6 +907,7 @@ async function runCheck(env, runAll = false) {
     nextCursor,
     retriedCount,
     retryQueueSize: nextRetryQueue.length,
+    retryQueue: nextRetryQueue,
     allFeedsCount: allTargets.length,
     totalFeeds: activeTargets.length,
     okFeeds: results.filter((r) => r.ok).length,
@@ -896,7 +916,7 @@ async function runCheck(env, runAll = false) {
     results,
   };
 
-  if (env.STATE_KV) {
+  if (!runAll && env.STATE_KV) {
     await env.STATE_KV.put(STATUS_KV_KEY, JSON.stringify(summary));
   }
   return summary;

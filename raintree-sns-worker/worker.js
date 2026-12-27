@@ -1754,88 +1754,97 @@ async function loadMemberArchive(env, tag) {
   }
 }
 
-async function renderMemberPosts(env, memberIdx, page = 0) {
+async function replayAllMemberPosts(env, targetChatId, memberIdx) {
   const member = MEMBER_LIST[memberIdx];
-  if (!member) return renderMemberMenu(0);
-  const memberPage = Math.floor(memberIdx / MEMBERS_PER_PAGE);
+  if (!member) return { ok: false, count: 0 };
   const list = await loadMemberArchive(env, member.tag);
 
   if (!list.length) {
-    return {
+    await tgApi(env, "sendMessage", {
+      chat_id: targetChatId,
       text:
         `📂 <b>#${escapeHtml(member.tag)}</b>（${escapeHtml(member.name)}）\n\n` +
         "暫未有新收錄的歷史推送紀錄。\n之後有新動態發出時會自動收錄於此！",
-      reply_markup: {
-        inline_keyboard: [[{ text: "🔙 返回成員目錄", callback_data: `m:${memberPage}` }]],
-      },
-    };
-  }
-
-  const totalPages = Math.max(1, Math.ceil(list.length / POSTS_PER_PAGE));
-  const safePage = Math.min(Math.max(0, Number(page) || 0), totalPages - 1);
-  const start = safePage * POSTS_PER_PAGE;
-  const slice = list.slice(start, start + POSTS_PER_PAGE);
-
-  const keyboard = [];
-  for (let i = 0; i < slice.length; i++) {
-    const postIdx = start + i;
-    const item = slice[i];
-    const icon = platformShortIcon(item.p);
-    const shortTime = item.t ? item.t.slice(5, 16) : "";
-    const snippet = item.s ? item.s.slice(0, 22) : "查看推送";
-    const label = `${icon} ${shortTime} ${snippet}`.trim().slice(0, 60);
-    keyboard.push([{ text: label, callback_data: `s:${memberIdx}:${postIdx}` }]);
-  }
-
-  const navRow = [];
-  if (safePage > 0) navRow.push({ text: "⬅️ 上一頁", callback_data: `p:${memberIdx}:${safePage - 1}` });
-  navRow.push({ text: `第 ${safePage + 1}/${totalPages} 頁`, callback_data: "noop" });
-  if (safePage + 1 < totalPages) navRow.push({ text: "下一頁 ➡️", callback_data: `p:${memberIdx}:${safePage + 1}` });
-  keyboard.push(navRow);
-  keyboard.push([{ text: "🔙 返回成員目錄", callback_data: `m:${memberPage}` }]);
-
-  const text =
-    `📂 <b>#${escapeHtml(member.tag)}</b>（${escapeHtml(member.name)}）\n` +
-    `已收錄最近 <b>${list.length}</b> 條推送，點擊即可重溫完整內容：`;
-  return { text, reply_markup: { inline_keyboard: keyboard } };
-}
-
-async function replayArchivedPost(env, targetChatId, memberIdx, postIdx) {
-  const member = MEMBER_LIST[memberIdx];
-  if (!member) return { ok: false, note: "找不到成員" };
-  const list = await loadMemberArchive(env, member.tag);
-  const entry = list[postIdx];
-  if (!entry || !Array.isArray(entry.m) || !entry.m.length) {
-    return { ok: false, note: "此紀錄已過期或不可用" };
-  }
-
-  if (entry.m.length > 1) {
-    const r = await tgApi(env, "copyMessages", {
-      chat_id: targetChatId,
-      from_chat_id: env.TG_CHAT_ID,
-      message_ids: entry.m,
-    });
-    if (r.ok) return { ok: true, note: "已傳送完整相簿" };
-  } else {
-    const r = await tgApi(env, "copyMessage", {
-      chat_id: targetChatId,
-      from_chat_id: env.TG_CHAT_ID,
-      message_id: entry.m[0],
-    });
-    if (r.ok) return { ok: true, note: "已傳送貼文" };
-  }
-
-  // 後備：若 Channel 訊息已刪除，改回傳原文連結
-  if (entry.u) {
-    await tgApi(env, "sendMessage", {
-      chat_id: targetChatId,
-      text: `${platformShortIcon(entry.p)} <b>#${escapeHtml(member.tag)}</b> ${escapeHtml(entry.t)}\n${escapeHtml(entry.s)}`,
       parse_mode: "HTML",
-      reply_markup: buildSourceReplyMarkup(entry.u),
+      reply_markup: {
+        inline_keyboard: [[{ text: "📚 選擇其他成員", callback_data: "m:0" }]],
+      },
     });
-    return { ok: true, note: "已傳送原文連結" };
+    return { ok: true, count: 0 };
   }
-  return { ok: false, note: "無法重播此訊息" };
+
+  // 收集全部已收錄的 Channel message_id，依舊到新嚴格遞增排序，用 copyMessages 一次過送晒
+  const allMsgIds = [];
+  const seenIds = new Set();
+  for (const entry of list) {
+    if (!Array.isArray(entry.m)) continue;
+    for (const id of entry.m) {
+      const n = Number(id);
+      if (Number.isInteger(n) && n > 0 && !seenIds.has(n)) {
+        seenIds.add(n);
+        allMsgIds.push(n);
+      }
+    }
+  }
+  allMsgIds.sort((a, b) => a - b);
+
+  let copiedOk = false;
+  if (allMsgIds.length) {
+    copiedOk = true;
+    for (let i = 0; i < allMsgIds.length; i += 50) {
+      const chunk = allMsgIds.slice(i, i + 50);
+      const r = await tgApi(env, "copyMessages", {
+        chat_id: targetChatId,
+        from_chat_id: env.TG_CHAT_ID,
+        message_ids: chunk,
+      });
+      if (!r.ok) {
+        copiedOk = false;
+        break;
+      }
+    }
+  }
+
+  // 後備：若整批 copyMessages 遇到已被刪除的訊息，逐條由舊到新補送
+  if (!copiedOk) {
+    const oldestFirst = [...list].reverse();
+    for (const entry of oldestFirst) {
+      const ids = Array.isArray(entry.m) ? entry.m.map(Number).filter((n) => Number.isInteger(n) && n > 0).sort((a, b) => a - b) : [];
+      if (ids.length > 1) {
+        const r = await tgApi(env, "copyMessages", {
+          chat_id: targetChatId,
+          from_chat_id: env.TG_CHAT_ID,
+          message_ids: ids,
+        });
+        if (r.ok) continue;
+      } else if (ids.length === 1) {
+        const r = await tgApi(env, "copyMessage", {
+          chat_id: targetChatId,
+          from_chat_id: env.TG_CHAT_ID,
+          message_id: ids[0],
+        });
+        if (r.ok) continue;
+      }
+      if (entry.u) {
+        await tgApi(env, "sendMessage", {
+          chat_id: targetChatId,
+          text: `${platformShortIcon(entry.p)} <b>#${escapeHtml(member.tag)}</b> ${escapeHtml(entry.t)}\n${escapeHtml(entry.s)}`,
+          parse_mode: "HTML",
+          reply_markup: buildSourceReplyMarkup(entry.u),
+        });
+      }
+    }
+  }
+
+  await tgApi(env, "sendMessage", {
+    chat_id: targetChatId,
+    text: `✅ 已傳送 <b>#${escapeHtml(member.tag)}</b> 全部 <b>${list.length}</b> 條收錄推送`,
+    parse_mode: "HTML",
+    reply_markup: {
+      inline_keyboard: [[{ text: "📚 選擇其他成員", callback_data: "m:0" }]],
+    },
+  });
+  return { ok: true, count: list.length };
 }
 
 async function handleTelegramWebhook(env, update) {
@@ -1845,7 +1854,7 @@ async function handleTelegramWebhook(env, update) {
     const chatId = update.message.chat.id;
     const text = String(update.message.text || "").trim();
     if (/^\/(start|menu|members)\b/i.test(text)) {
-      const view = renderMemberMenu(0);
+      const view = renderMemberMenu();
       await tgApi(env, "sendMessage", {
         chat_id: chatId,
         text: view.text,
@@ -1860,19 +1869,16 @@ async function handleTelegramWebhook(env, update) {
     const cq = update.callback_query;
     const data = String(cq.data || "");
     const chatId = cq.message?.chat?.id;
-    const msgId = cq.message?.message_id;
 
     if (data === "noop") {
       await tgApi(env, "answerCallbackQuery", { callback_query_id: cq.id });
       return;
     }
 
-    if (data.startsWith("m:") && chatId && msgId) {
-      const page = Number.parseInt(data.slice(2), 10) || 0;
-      const view = renderMemberMenu(page);
-      await tgApi(env, "editMessageText", {
+    if (data.startsWith("m:") && chatId) {
+      const view = renderMemberMenu();
+      await tgApi(env, "sendMessage", {
         chat_id: chatId,
-        message_id: msgId,
         text: view.text,
         parse_mode: "HTML",
         reply_markup: view.reply_markup,
@@ -1881,31 +1887,15 @@ async function handleTelegramWebhook(env, update) {
       return;
     }
 
-    if (data.startsWith("p:") && chatId && msgId) {
-      const [, idxStr, pageStr] = data.split(":");
+    if (data.startsWith("p:") && chatId) {
+      const [, idxStr] = data.split(":");
       const memberIdx = Number.parseInt(idxStr, 10) || 0;
-      const page = Number.parseInt(pageStr, 10) || 0;
-      const view = await renderMemberPosts(env, memberIdx, page);
-      await tgApi(env, "editMessageText", {
-        chat_id: chatId,
-        message_id: msgId,
-        text: view.text,
-        parse_mode: "HTML",
-        reply_markup: view.reply_markup,
-      });
-      await tgApi(env, "answerCallbackQuery", { callback_query_id: cq.id });
-      return;
-    }
-
-    if (data.startsWith("s:") && chatId) {
-      const [, idxStr, postStr] = data.split(":");
-      const memberIdx = Number.parseInt(idxStr, 10) || 0;
-      const postIdx = Number.parseInt(postStr, 10) || 0;
-      const res = await replayArchivedPost(env, chatId, memberIdx, postIdx);
+      const member = MEMBER_LIST[memberIdx];
       await tgApi(env, "answerCallbackQuery", {
         callback_query_id: cq.id,
-        text: res.note,
+        text: member ? `正在傳送 ${member.name} 全部推送…` : "載入中…",
       });
+      await replayAllMemberPosts(env, chatId, memberIdx);
       return;
     }
 
@@ -1923,38 +1913,63 @@ async function setupTelegramWebhook(env, origin) {
   const cmds = await tgApi(env, "setMyCommands", {
     commands: [
       { command: "menu", description: "📚 開啟 Rain Tree 成員推送目錄" },
-      { command: "start", description: "📚 開始使用成員分頁導覽" },
+      { command: "start", description: "📚 開始使用成員導覽" },
     ],
   });
   return { ok: wh.ok, webhookUrl, setWebhook: wh.data, setMyCommands: cmds.data };
+}
+
+function buildPinnedChannelMenuText() {
+  const officialTag = `#${MEMBER_LIST[0].tag}`;
+  const memberTags = MEMBER_LIST.slice(1).map((m) => `#${m.tag}`);
+  const lines = [];
+  for (let i = 0; i < memberTags.length; i += 4) {
+    lines.push(memberTags.slice(i, i + 4).join("  "));
+  }
+  return (
+    "📚 <b>Rain Tree 成員推送目錄</b>\n\n" +
+    "🔎 <b>Channel 內一鍵篩選全部舊 Post</b>（點擊成員名）：\n" +
+    `${escapeHtml(officialTag)}\n` +
+    `${escapeHtml(lines.join("\n"))}\n\n` +
+    "👇 或點擊下方按鈕由機器人一次過發送該成員全部新收錄推送："
+  );
 }
 
 async function pinChannelMenu(env, force = false) {
   if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
     return { ok: false, error: "missing TG_BOT_TOKEN or TG_CHAT_ID" };
   }
-  if (!force && env.STATE_KV) {
-    const existingId = await env.STATE_KV.get(PINNED_MENU_KV_KEY);
-    if (existingId) {
-      return { ok: true, alreadyPinned: true, messageId: Number(existingId) };
-    }
-  }
   const me = await tgApi(env, "getMe", {});
   const botUsername = me.data?.result?.username;
   if (!botUsername) return { ok: false, error: "failed to resolve bot username", me: me.data };
 
   const deepLink = `https://t.me/${botUsername}?start=menu`;
+  const text = buildPinnedChannelMenuText();
+  const replyMarkup = {
+    inline_keyboard: [[{ text: "📚 成員目錄", url: deepLink }]],
+  };
+
+  if (!force && env.STATE_KV) {
+    const existingId = await env.STATE_KV.get(PINNED_MENU_KV_KEY);
+    if (existingId) {
+      const edited = await tgApi(env, "editMessageText", {
+        chat_id: env.TG_CHAT_ID,
+        message_id: Number(existingId),
+        text,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: replyMarkup,
+      });
+      return { ok: edited.ok, updatedInPlace: true, messageId: Number(existingId), deepLink, edited: edited.data };
+    }
+  }
+
   const sent = await tgApi(env, "sendMessage", {
     chat_id: env.TG_CHAT_ID,
-    text:
-      "📚 <b>Rain Tree 成員推送目錄</b>\n\n" +
-      "想按成員分頁瀏覽歷史推送（X / Instagram / Story / TikTok）？\n" +
-      "點擊下方按鈕即可一鍵開啟 16 位成員分頁導覽 👇",
+    text,
     parse_mode: "HTML",
     disable_web_page_preview: true,
-    reply_markup: {
-      inline_keyboard: [[{ text: "📚 成員目錄", url: deepLink }]],
-    },
+    reply_markup: replyMarkup,
   });
   if (!sent.ok) return { ok: false, step: "sendMessage", data: sent.data };
 

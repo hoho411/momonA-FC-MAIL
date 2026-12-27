@@ -196,7 +196,7 @@ function sleep(ms) {
 }
 
 function getRssHubBases(env) {
-  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.ktachibana.party";
+  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.cups.moe,https://rsshub.ktachibana.party";
   return raw
     .split(",")
     .map((s) => s.trim().replace(/\/+$/, ""))
@@ -409,33 +409,39 @@ const MAX_VIDEO_UPLOAD_BYTES = 45 * 1024 * 1024; // 避開 Telegram Bot API 50 M
 async function fetchTikTokMedia(link) {
   const cleanLink = String(link || "").trim();
   if (!/tiktok\.com/i.test(cleanLink)) return null;
-  try {
-    const res = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(cleanLink)}`, {
-      headers: { "User-Agent": "IdolsSNSBot/1.0" },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      logEvent("tiktok_resolve_failed", { status: res.status, link: cleanLink });
+  let lastFail = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await sleep(1500);
+    try {
+      const res = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(cleanLink)}`, {
+        headers: { "User-Agent": "IdolsSNSBot/1.0" },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        lastFail = { status: res.status, link: cleanLink, attempt: attempt + 1 };
+        continue;
+      }
+      const json = await res.json();
+      if (json?.code !== 0 || !json?.data) {
+        lastFail = { code: json?.code, msg: String(json?.msg || "").slice(0, 120), link: cleanLink, attempt: attempt + 1 };
+        if (String(json?.msg || "").includes("1 day")) break; // 每日上限唔好無謂 retry
+        continue;
+      }
+      const d = json.data;
+      if (Array.isArray(d.images) && d.images.length) {
+        const imgs = d.images.filter((u) => typeof u === "string" && u).slice(0, 10);
+        if (imgs.length) return imgs.map((url) => ({ type: "photo", url }));
+      }
+      if (typeof d.play === "string" && d.play) {
+        return [{ type: "video", url: d.play, size: Number(d.size || 0), id: String(d.id || "tiktok") }];
+      }
       return null;
+    } catch (err) {
+      lastFail = { link: cleanLink, error: String(err), attempt: attempt + 1 };
     }
-    const json = await res.json();
-    if (json?.code !== 0 || !json?.data) {
-      logEvent("tiktok_resolve_failed", { code: json?.code, msg: String(json?.msg || "").slice(0, 120), link: cleanLink });
-      return null;
-    }
-    const d = json.data;
-    if (Array.isArray(d.images) && d.images.length) {
-      const imgs = d.images.filter((u) => typeof u === "string" && u).slice(0, 10);
-      if (imgs.length) return imgs.map((url) => ({ type: "photo", url }));
-    }
-    if (typeof d.play === "string" && d.play) {
-      return [{ type: "video", url: d.play, size: Number(d.size || 0), id: String(d.id || "tiktok") }];
-    }
-    return null;
-  } catch (err) {
-    logEvent("tiktok_resolve_error", { link: cleanLink, error: String(err) });
-    return null;
   }
+  if (lastFail) logEvent("tiktok_resolve_failed", lastFail);
+  return null;
 }
 
 async function sendSourceButtonReply(env, replyMarkup, replyToMessageId, text = "🔗 Source Link") {
@@ -475,9 +481,20 @@ async function readTelegramError(res) {
   return raw.slice(0, 200).replace(/\s+/g, " ");
 }
 
+async function finishMediaGroup(env, data, extraText, replyMarkup) {
+  const firstMessageId = data?.result?.[0]?.message_id || null;
+  if (extraText) {
+    await sendLongTelegramText(env, extraText, replyMarkup, firstMessageId);
+  } else if (replyMarkup) {
+    await sendSourceButtonReply(env, replyMarkup, firstMessageId, "👆 原文連結");
+  }
+  return { ok: true, firstMessageId };
+}
+
 async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, replyMarkup) {
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
-  const media = mediaItems.slice(0, 10).map((m, idx) => {
+  const capped = mediaItems.slice(0, 10);
+  const media = capped.map((m, idx) => {
     const entry = {
       type: m.type === "video" ? "video" : "photo",
       media: m.url,
@@ -495,23 +512,61 @@ async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, reply
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: env.TG_CHAT_ID, media }),
     });
-    if (!r.ok) {
-      const description = await readTelegramError(r);
-      logEvent("telegram_mediagroup_failed", { status: r.status, description });
-      return { ok: false, firstMessageId: null };
+    if (r.ok) {
+      const data = await r.json().catch(() => null);
+      return await finishMediaGroup(env, data, extraText, replyMarkup);
     }
-    const data = await r.json().catch(() => null);
-    const firstMessageId = data?.result?.[0]?.message_id || null;
-    if (extraText) {
-      await sendLongTelegramText(env, extraText, replyMarkup, firstMessageId);
-    } else if (replyMarkup) {
-      await sendSourceButtonReply(env, replyMarkup, firstMessageId, "👆 原文連結");
-    }
-    return { ok: true, firstMessageId };
+    const description = await readTelegramError(r);
+    logEvent("telegram_mediagroup_failed", { status: r.status, description });
   } catch (err) {
     logEvent("telegram_mediagroup_error", { error: String(err) });
-    return { ok: false, firstMessageId: null };
   }
+
+  // Fallback：當 Telegram 直抓 URL 失敗（如 WEBPAGE_CURL_FAILED），改由 Worker 下載全部媒體再以 attach:// 上傳相簿
+  try {
+    const form = new FormData();
+    form.append("chat_id", env.TG_CHAT_ID);
+    const attachedMedia = [];
+    for (let i = 0; i < capped.length; i++) {
+      const m = capped[i];
+      const isVideo = m.type === "video";
+      const maxBytes = isVideo ? 20 * 1024 * 1024 : 10 * 1024 * 1024;
+      const mRes = await fetch(m.url, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+        signal: AbortSignal.timeout(25000),
+      });
+      if (!mRes.ok) continue;
+      const contentLen = Number(mRes.headers.get("content-length") || 0);
+      if (contentLen && contentLen > maxBytes) continue;
+      const buf = await mRes.arrayBuffer();
+      if (!buf.byteLength || buf.byteLength > maxBytes) continue;
+      const field = `media${attachedMedia.length}`;
+      const mime = (mRes.headers.get("content-type") || (isVideo ? "video/mp4" : "image/jpeg")).split(";")[0].trim();
+      const ext = isVideo ? "mp4" : mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
+      form.append(field, new Blob([buf], { type: mime }), `${field}.${ext}`);
+      const entry = { type: isVideo ? "video" : "photo", media: `attach://${field}` };
+      if (isVideo) entry.supports_streaming = true;
+      if (attachedMedia.length === 0 && caption) {
+        entry.caption = caption;
+        entry.parse_mode = "HTML";
+      }
+      attachedMedia.push(entry);
+    }
+    if (attachedMedia.length >= 2) {
+      form.append("media", JSON.stringify(attachedMedia));
+      const r2 = await fetch(`${apiBase}/sendMediaGroup`, { method: "POST", body: form });
+      if (r2.ok) {
+        logEvent("telegram_mediagroup_upload_ok", { count: attachedMedia.length });
+        const data2 = await r2.json().catch(() => null);
+        return await finishMediaGroup(env, data2, extraText, replyMarkup);
+      }
+      const desc2 = await readTelegramError(r2);
+      logEvent("telegram_mediagroup_upload_failed", { status: r2.status, description: desc2 });
+    }
+  } catch (err) {
+    logEvent("telegram_mediagroup_upload_error", { error: String(err) });
+  }
+  return { ok: false, firstMessageId: null };
 }
 
 async function sendTelegram(env, item, target) {

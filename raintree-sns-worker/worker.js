@@ -481,7 +481,72 @@ async function readTelegramError(res) {
   return raw.slice(0, 200).replace(/\s+/g, " ");
 }
 
+const MEMBER_LIST = Object.values(IG_STORY_USERS).map(({ name, tag }) => ({ name, tag }));
+const MAX_MEMBER_ARCHIVE = 30;
+const MEMBERS_PER_PAGE = 6;
+const POSTS_PER_PAGE = 5;
+const PINNED_MENU_KV_KEY = "pinned_menu_msg_id";
+
+let currentSendMessageIds = [];
+
+function resetSendMessageIds() {
+  currentSendMessageIds = [];
+}
+
+function recordMessageIdsFromData(data) {
+  const result = data?.result;
+  if (Array.isArray(result)) {
+    for (const m of result) {
+      if (m?.message_id && !currentSendMessageIds.includes(m.message_id)) {
+        currentSendMessageIds.push(m.message_id);
+      }
+    }
+  } else if (result?.message_id && !currentSendMessageIds.includes(result.message_id)) {
+    currentSendMessageIds.push(result.message_id);
+  }
+}
+
+async function captureMessageIds(res) {
+  const data = await res.json().catch(() => null);
+  recordMessageIdsFromData(data);
+  return data;
+}
+
+function archiveKvKey(tag) {
+  return `archive:${tag}`;
+}
+
+async function recordMemberArchive(env, { tag, platform, hkTime, preview, messageIds, link }) {
+  if (!env.STATE_KV || !tag || !Array.isArray(messageIds) || !messageIds.length) return;
+  try {
+    const key = archiveKvKey(tag);
+    const raw = await env.STATE_KV.get(key);
+    let list = [];
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) list = parsed;
+      } catch {
+        list = [];
+      }
+    }
+    const cleanPreview = String(preview || "").replace(/\s+/g, " ").trim().slice(0, 60);
+    const entry = {
+      p: platform || "x",
+      t: hkTime || "",
+      s: cleanPreview,
+      m: messageIds.slice(0, 12),
+      u: link || "",
+    };
+    list.unshift(entry);
+    await env.STATE_KV.put(key, JSON.stringify(list.slice(0, MAX_MEMBER_ARCHIVE)));
+  } catch (err) {
+    logEvent("member_archive_error", { tag, error: String(err) });
+  }
+}
+
 async function finishMediaGroup(env, data, extraText, replyMarkup) {
+  recordMessageIdsFromData(data);
   const firstMessageId = data?.result?.[0]?.message_id || null;
   if (extraText) {
     await sendLongTelegramText(env, extraText, replyMarkup, firstMessageId);
@@ -570,6 +635,7 @@ async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, reply
 }
 
 async function sendTelegram(env, item, target) {
+  resetSendMessageIds();
   if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
     logEvent("telegram_missing_env");
     return false;
@@ -655,6 +721,7 @@ async function sendTelegram(env, item, target) {
         body: JSON.stringify(payload),
       });
       if (r.ok) {
+        await captureMessageIds(r);
         if (!fitsCaption) {
           return await sendLongTelegramText(env, extraText, replyMarkup);
         }
@@ -687,6 +754,7 @@ async function sendTelegram(env, item, target) {
               form.append("video", new Blob([buf], { type: "video/mp4" }), `${first.id || "video"}.mp4`);
               const r = await fetch(`${apiBase}/sendVideo`, { method: "POST", body: form });
               if (r.ok) {
+                await captureMessageIds(r);
                 logEvent("telegram_video_upload_ok", { bytes: buf.byteLength, platform: target.platform });
                 if (!fitsCaption) {
                   return await sendLongTelegramText(env, extraText, replyMarkup);
@@ -725,6 +793,7 @@ async function sendTelegram(env, item, target) {
               form.append("photo", new Blob([buf], { type: mime }), `photo.${ext}`);
               const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
               if (r.ok) {
+                await captureMessageIds(r);
                 logEvent("telegram_photo_upload_ok", { bytes: buf.byteLength, platform: target.platform });
                 if (!fitsCaption) {
                   return await sendLongTelegramText(env, extraText, replyMarkup);
@@ -757,6 +826,7 @@ async function sendTelegram(env, item, target) {
           body: JSON.stringify(payload),
         });
         if (r.ok) {
+          await captureMessageIds(r);
           if (!fitsCaption) return await sendLongTelegramText(env, extraText, replyMarkup);
           return true;
         }
@@ -939,6 +1009,14 @@ async function runCheck(env, runAll = false) {
         });
         if (env.STATE_KV) {
           await env.STATE_KV.put(key, JSON.stringify(seen.slice(0, MAX_SAVED_IDS)));
+          await recordMemberArchive(env, {
+            tag: target.tag,
+            platform: target.platform,
+            hkTime: formatHkTime(item.pubDate),
+            preview: item.desc || item.title || "",
+            messageIds: [...currentSendMessageIds],
+            link: item.link || "",
+          });
         }
       }
     }
@@ -978,6 +1056,7 @@ async function runCheck(env, runAll = false) {
 }
 
 async function sendTelegramStory(env, story) {
+  resetSendMessageIds();
   if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
     logEvent("telegram_missing_env");
     return false;
@@ -1028,13 +1107,19 @@ async function sendTelegramStory(env, story) {
         if (isVideo) {
           form.append("video", new Blob([buf], { type: "video/mp4" }), `story_${story.id}.mp4`);
           const r = await fetch(`${apiBase}/sendVideo`, { method: "POST", body: form });
-          if (r.ok) return true;
+          if (r.ok) {
+            await captureMessageIds(r);
+            return true;
+          }
           const description = await readTelegramError(r);
           logEvent("tg_story_video_upload_failed", { status: r.status, description });
         } else {
           form.append("photo", new Blob([buf], { type: "image/jpeg" }), `story_${story.id}.jpg`);
           const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
-          if (r.ok) return true;
+          if (r.ok) {
+            await captureMessageIds(r);
+            return true;
+          }
           const description = await readTelegramError(r);
           logEvent("tg_story_photo_upload_failed", { status: r.status, description });
         }
@@ -1055,7 +1140,10 @@ async function sendTelegramStory(env, story) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (r.ok) return true;
+      if (r.ok) {
+        await captureMessageIds(r);
+        return true;
+      }
       const description = await readTelegramError(r);
       logEvent("tg_story_url_fallback_failed", { status: r.status, type: isVideo ? "video" : "photo", description });
     } catch (err) {
@@ -1072,7 +1160,9 @@ async function sendTelegramStory(env, story) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!r.ok) {
+    if (r.ok) {
+      await captureMessageIds(r);
+    } else {
       const description = await readTelegramError(r);
       logEvent("tg_story_text_failed", { status: r.status, description });
     }
@@ -1157,12 +1247,22 @@ async function runStoriesCheck(env, seedOnly = false) {
         seen.push(sid);
         pushed += 1;
         const username = String(s.creator_username || s.user?.username || s.username || "").toLowerCase();
-        const info = IG_STORY_USERS[username] || { name: username };
+        const info = IG_STORY_USERS[username] || { name: username, tag: username };
+        const takenTs = s.taken_at_ts || s.taken_at;
+        const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
         logEvent("tg_pushed", {
           name: info.name,
           platform: "ig_story",
           handle: username,
           id: sid,
+        });
+        await recordMemberArchive(env, {
+          tag: info.tag,
+          platform: "ig_story",
+          hkTime,
+          preview: String(s.caption_text || "").trim() || (s.is_video || s.media_type === 2 ? "Story 影片" : "Story 相片"),
+          messageIds: [...currentSendMessageIds],
+          link: s.story_permalink || "",
         });
       }
     }
@@ -1349,7 +1449,9 @@ async function sendLongTelegramText(env, text, replyMarkup, replyToMessageId) {
           body: JSON.stringify(plainPayload),
         });
       }
-      if (!r.ok) {
+      if (r.ok) {
+        await captureMessageIds(r);
+      } else {
         const description = await readTelegramError(r);
         logEvent("telegram_long_text_failed", { status: r.status, description });
         allOk = false;
@@ -1363,6 +1465,7 @@ async function sendLongTelegramText(env, text, replyMarkup, replyToMessageId) {
 }
 
 async function sendTelegramIgPost(env, post) {
+  resetSendMessageIds();
   if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return false;
 
   const username = String(post.scraped_username || post.user?.username || "").toLowerCase();
@@ -1441,6 +1544,7 @@ async function sendTelegramIgPost(env, post) {
         form.append("photo", new Blob([buf], { type: "image/jpeg" }), `post_${post.code || "ig"}.jpg`);
         const r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
         if (r.ok) {
+          await captureMessageIds(r);
           photoSent = true;
         } else {
           const description = await readTelegramError(r);
@@ -1466,6 +1570,7 @@ async function sendTelegramIgPost(env, post) {
           body: JSON.stringify(payload),
         });
         if (r.ok) {
+          await captureMessageIds(r);
           photoSent = true;
         } else {
           const description = await readTelegramError(r);
@@ -1557,12 +1662,24 @@ async function runIgPostsCheck(env, seedOnly = false) {
         seen.push(pid);
         pushed += 1;
         const username = String(p.scraped_username || p.user?.username || "").toLowerCase();
-        const info = IG_STORY_USERS[username] || { name: username };
+        const info = IG_STORY_USERS[username] || { name: username, tag: username };
+        const takenTs = p.taken_at;
+        const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
+        const cap = typeof p.caption === "string" ? p.caption.trim() : (p.caption?.text || "").trim();
+        const postUrl = p.post_url || (p.code ? `https://www.instagram.com/p/${p.code}/` : "");
         logEvent("tg_pushed", {
           name: info.name,
           platform: "ig_post",
           handle: username,
           id: pid,
+        });
+        await recordMemberArchive(env, {
+          tag: info.tag,
+          platform: "ig_post",
+          hkTime,
+          preview: cap || "Instagram 新貼文",
+          messageIds: [...currentSendMessageIds],
+          link: postUrl,
         });
       }
     }
@@ -1587,9 +1704,295 @@ async function runIgPostsCheck(env, seedOnly = false) {
   return summary;
 }
 
+async function tgApi(env, method, payload) {
+  const res = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => null);
+  return { ok: res.ok && Boolean(data?.ok), status: res.status, data };
+}
+
+function platformShortIcon(p) {
+  if (p === "x") return "𝕏";
+  if (p === "tiktok") return "🎵";
+  if (p === "ig_story") return "⏳";
+  if (p === "ig_post" || p === "instagram") return "📸";
+  return "📌";
+}
+
+function renderMemberMenu(page = 0) {
+  const totalPages = Math.max(1, Math.ceil(MEMBER_LIST.length / MEMBERS_PER_PAGE));
+  const safePage = Math.min(Math.max(0, Number(page) || 0), totalPages - 1);
+  const start = safePage * MEMBERS_PER_PAGE;
+  const slice = MEMBER_LIST.slice(start, start + MEMBERS_PER_PAGE);
+
+  const keyboard = [];
+  for (let i = 0; i < slice.length; i += 2) {
+    const row = [];
+    for (let j = i; j < Math.min(i + 2, slice.length); j++) {
+      const idx = start + j;
+      row.push({ text: slice[j].name, callback_data: `p:${idx}:0` });
+    }
+    keyboard.push(row);
+  }
+
+  const navRow = [];
+  if (safePage > 0) navRow.push({ text: "⬅️ 上一頁", callback_data: `m:${safePage - 1}` });
+  navRow.push({ text: `第 ${safePage + 1}/${totalPages} 頁`, callback_data: "noop" });
+  if (safePage + 1 < totalPages) navRow.push({ text: "下一頁 ➡️", callback_data: `m:${safePage + 1}` });
+  keyboard.push(navRow);
+
+  const text =
+    "📚 <b>Rain Tree 成員推送目錄</b>\n" +
+    "請選擇成員查看最近推送紀錄（點擊貼文即可重溫完整圖文／影片）：";
+  return { text, reply_markup: { inline_keyboard: keyboard } };
+}
+
+async function loadMemberArchive(env, tag) {
+  if (!env.STATE_KV || !tag) return [];
+  const raw = await env.STATE_KV.get(archiveKvKey(tag));
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function renderMemberPosts(env, memberIdx, page = 0) {
+  const member = MEMBER_LIST[memberIdx];
+  if (!member) return renderMemberMenu(0);
+  const memberPage = Math.floor(memberIdx / MEMBERS_PER_PAGE);
+  const list = await loadMemberArchive(env, member.tag);
+
+  if (!list.length) {
+    return {
+      text:
+        `📂 <b>#${escapeHtml(member.tag)}</b>（${escapeHtml(member.name)}）\n\n` +
+        "暫未有新收錄的歷史推送紀錄。\n之後有新動態發出時會自動收錄於此！",
+      reply_markup: {
+        inline_keyboard: [[{ text: "🔙 返回成員目錄", callback_data: `m:${memberPage}` }]],
+      },
+    };
+  }
+
+  const totalPages = Math.max(1, Math.ceil(list.length / POSTS_PER_PAGE));
+  const safePage = Math.min(Math.max(0, Number(page) || 0), totalPages - 1);
+  const start = safePage * POSTS_PER_PAGE;
+  const slice = list.slice(start, start + POSTS_PER_PAGE);
+
+  const keyboard = [];
+  for (let i = 0; i < slice.length; i++) {
+    const postIdx = start + i;
+    const item = slice[i];
+    const icon = platformShortIcon(item.p);
+    const shortTime = item.t ? item.t.slice(5, 16) : "";
+    const snippet = item.s ? item.s.slice(0, 22) : "查看推送";
+    const label = `${icon} ${shortTime} ${snippet}`.trim().slice(0, 60);
+    keyboard.push([{ text: label, callback_data: `s:${memberIdx}:${postIdx}` }]);
+  }
+
+  const navRow = [];
+  if (safePage > 0) navRow.push({ text: "⬅️ 上一頁", callback_data: `p:${memberIdx}:${safePage - 1}` });
+  navRow.push({ text: `第 ${safePage + 1}/${totalPages} 頁`, callback_data: "noop" });
+  if (safePage + 1 < totalPages) navRow.push({ text: "下一頁 ➡️", callback_data: `p:${memberIdx}:${safePage + 1}` });
+  keyboard.push(navRow);
+  keyboard.push([{ text: "🔙 返回成員目錄", callback_data: `m:${memberPage}` }]);
+
+  const text =
+    `📂 <b>#${escapeHtml(member.tag)}</b>（${escapeHtml(member.name)}）\n` +
+    `已收錄最近 <b>${list.length}</b> 條推送，點擊即可重溫完整內容：`;
+  return { text, reply_markup: { inline_keyboard: keyboard } };
+}
+
+async function replayArchivedPost(env, targetChatId, memberIdx, postIdx) {
+  const member = MEMBER_LIST[memberIdx];
+  if (!member) return { ok: false, note: "找不到成員" };
+  const list = await loadMemberArchive(env, member.tag);
+  const entry = list[postIdx];
+  if (!entry || !Array.isArray(entry.m) || !entry.m.length) {
+    return { ok: false, note: "此紀錄已過期或不可用" };
+  }
+
+  if (entry.m.length > 1) {
+    const r = await tgApi(env, "copyMessages", {
+      chat_id: targetChatId,
+      from_chat_id: env.TG_CHAT_ID,
+      message_ids: entry.m,
+    });
+    if (r.ok) return { ok: true, note: "已傳送完整相簿" };
+  } else {
+    const r = await tgApi(env, "copyMessage", {
+      chat_id: targetChatId,
+      from_chat_id: env.TG_CHAT_ID,
+      message_id: entry.m[0],
+    });
+    if (r.ok) return { ok: true, note: "已傳送貼文" };
+  }
+
+  // 後備：若 Channel 訊息已刪除，改回傳原文連結
+  if (entry.u) {
+    await tgApi(env, "sendMessage", {
+      chat_id: targetChatId,
+      text: `${platformShortIcon(entry.p)} <b>#${escapeHtml(member.tag)}</b> ${escapeHtml(entry.t)}\n${escapeHtml(entry.s)}`,
+      parse_mode: "HTML",
+      reply_markup: buildSourceReplyMarkup(entry.u),
+    });
+    return { ok: true, note: "已傳送原文連結" };
+  }
+  return { ok: false, note: "無法重播此訊息" };
+}
+
+async function handleTelegramWebhook(env, update) {
+  if (!env.TG_BOT_TOKEN || !update || typeof update !== "object") return;
+
+  if (update.message && update.message.chat?.type === "private") {
+    const chatId = update.message.chat.id;
+    const text = String(update.message.text || "").trim();
+    if (/^\/(start|menu|members)\b/i.test(text)) {
+      const view = renderMemberMenu(0);
+      await tgApi(env, "sendMessage", {
+        chat_id: chatId,
+        text: view.text,
+        parse_mode: "HTML",
+        reply_markup: view.reply_markup,
+      });
+    }
+    return;
+  }
+
+  if (update.callback_query) {
+    const cq = update.callback_query;
+    const data = String(cq.data || "");
+    const chatId = cq.message?.chat?.id;
+    const msgId = cq.message?.message_id;
+
+    if (data === "noop") {
+      await tgApi(env, "answerCallbackQuery", { callback_query_id: cq.id });
+      return;
+    }
+
+    if (data.startsWith("m:") && chatId && msgId) {
+      const page = Number.parseInt(data.slice(2), 10) || 0;
+      const view = renderMemberMenu(page);
+      await tgApi(env, "editMessageText", {
+        chat_id: chatId,
+        message_id: msgId,
+        text: view.text,
+        parse_mode: "HTML",
+        reply_markup: view.reply_markup,
+      });
+      await tgApi(env, "answerCallbackQuery", { callback_query_id: cq.id });
+      return;
+    }
+
+    if (data.startsWith("p:") && chatId && msgId) {
+      const [, idxStr, pageStr] = data.split(":");
+      const memberIdx = Number.parseInt(idxStr, 10) || 0;
+      const page = Number.parseInt(pageStr, 10) || 0;
+      const view = await renderMemberPosts(env, memberIdx, page);
+      await tgApi(env, "editMessageText", {
+        chat_id: chatId,
+        message_id: msgId,
+        text: view.text,
+        parse_mode: "HTML",
+        reply_markup: view.reply_markup,
+      });
+      await tgApi(env, "answerCallbackQuery", { callback_query_id: cq.id });
+      return;
+    }
+
+    if (data.startsWith("s:") && chatId) {
+      const [, idxStr, postStr] = data.split(":");
+      const memberIdx = Number.parseInt(idxStr, 10) || 0;
+      const postIdx = Number.parseInt(postStr, 10) || 0;
+      const res = await replayArchivedPost(env, chatId, memberIdx, postIdx);
+      await tgApi(env, "answerCallbackQuery", {
+        callback_query_id: cq.id,
+        text: res.note,
+      });
+      return;
+    }
+
+    await tgApi(env, "answerCallbackQuery", { callback_query_id: cq.id });
+  }
+}
+
+async function setupTelegramWebhook(env, origin) {
+  if (!env.TG_BOT_TOKEN) return { ok: false, error: "missing TG_BOT_TOKEN" };
+  const webhookUrl = `${origin}/webhook`;
+  const wh = await tgApi(env, "setWebhook", {
+    url: webhookUrl,
+    allowed_updates: ["message", "callback_query"],
+  });
+  const cmds = await tgApi(env, "setMyCommands", {
+    commands: [
+      { command: "menu", description: "📚 開啟 Rain Tree 成員推送目錄" },
+      { command: "start", description: "📚 開始使用成員分頁導覽" },
+    ],
+  });
+  return { ok: wh.ok, webhookUrl, setWebhook: wh.data, setMyCommands: cmds.data };
+}
+
+async function pinChannelMenu(env, force = false) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
+    return { ok: false, error: "missing TG_BOT_TOKEN or TG_CHAT_ID" };
+  }
+  if (!force && env.STATE_KV) {
+    const existingId = await env.STATE_KV.get(PINNED_MENU_KV_KEY);
+    if (existingId) {
+      return { ok: true, alreadyPinned: true, messageId: Number(existingId) };
+    }
+  }
+  const me = await tgApi(env, "getMe", {});
+  const botUsername = me.data?.result?.username;
+  if (!botUsername) return { ok: false, error: "failed to resolve bot username", me: me.data };
+
+  const deepLink = `https://t.me/${botUsername}?start=menu`;
+  const sent = await tgApi(env, "sendMessage", {
+    chat_id: env.TG_CHAT_ID,
+    text:
+      "📚 <b>Rain Tree 成員推送目錄</b>\n\n" +
+      "想按成員分頁瀏覽歷史推送（X / Instagram / Story / TikTok）？\n" +
+      "點擊下方按鈕即可一鍵開啟 16 位成員分頁導覽 👇",
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: {
+      inline_keyboard: [[{ text: "📚 成員目錄", url: deepLink }]],
+    },
+  });
+  if (!sent.ok) return { ok: false, step: "sendMessage", data: sent.data };
+
+  const messageId = sent.data.result.message_id;
+  const pinned = await tgApi(env, "pinChatMessage", {
+    chat_id: env.TG_CHAT_ID,
+    message_id: messageId,
+    disable_notification: true,
+  });
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(PINNED_MENU_KV_KEY, String(messageId));
+  }
+  return { ok: pinned.ok, messageId, deepLink, pinned: pinned.data };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/webhook" && request.method === "POST") {
+      const update = await request.json().catch(() => null);
+      if (update) await handleTelegramWebhook(env, update);
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/setup-webhook" && url.searchParams.get("confirm") === "1") {
+      return Response.json(await setupTelegramWebhook(env, url.origin));
+    }
+    if (url.pathname === "/pin-menu" && url.searchParams.get("confirm") === "1") {
+      const force = url.searchParams.get("force") === "1";
+      return Response.json(await pinChannelMenu(env, force));
+    }
     if (url.pathname === "/status") {
       const raw = env.STATE_KV ? await env.STATE_KV.get(STATUS_KV_KEY) : null;
       const storiesRaw = env.STATE_KV ? await env.STATE_KV.get(STORIES_STATUS_KV_KEY) : null;
@@ -1643,8 +2046,9 @@ export default {
       service: "raintree-sns-bot",
       targetsCount: TARGETS.length,
       batchSize: BATCH_SIZE,
+      membersCount: MEMBER_LIST.length,
       igStoryUsers: Object.keys(IG_STORY_USERS),
-      endpoints: ["/status", "/logs", "/logs?level=error", "/run", "/run?all=1", "/stories", "/ig-posts"],
+      endpoints: ["/status", "/logs", "/logs?level=error", "/run", "/run?all=1", "/stories", "/ig-posts", "/webhook"],
     });
   },
 

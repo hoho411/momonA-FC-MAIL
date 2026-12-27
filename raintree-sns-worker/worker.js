@@ -1722,27 +1722,19 @@ function platformShortIcon(p) {
   return "📌";
 }
 
-function renderMemberMenu(page = 0) {
-  const totalPages = Math.max(1, Math.ceil(MEMBER_LIST.length / MEMBERS_PER_PAGE));
-  const safePage = Math.min(Math.max(0, Number(page) || 0), totalPages - 1);
-  const start = safePage * MEMBERS_PER_PAGE;
-  const slice = MEMBER_LIST.slice(start, start + MEMBERS_PER_PAGE);
-
+function renderMemberMenu() {
   const keyboard = [];
-  for (let i = 0; i < slice.length; i += 2) {
-    const row = [];
-    for (let j = i; j < Math.min(i + 2, slice.length); j++) {
-      const idx = start + j;
-      row.push({ text: slice[j].name, callback_data: `p:${idx}:0` });
+  if (MEMBER_LIST.length > 0) {
+    // 第一行獨立顯示 Rain Tree（公式），其餘 16 位成員每行 2 人一次過列晒
+    keyboard.push([{ text: MEMBER_LIST[0].name, callback_data: "p:0:0" }]);
+    for (let i = 1; i < MEMBER_LIST.length; i += 2) {
+      const row = [];
+      for (let j = i; j < Math.min(i + 2, MEMBER_LIST.length); j++) {
+        row.push({ text: MEMBER_LIST[j].name, callback_data: `p:${j}:0` });
+      }
+      keyboard.push(row);
     }
-    keyboard.push(row);
   }
-
-  const navRow = [];
-  if (safePage > 0) navRow.push({ text: "⬅️ 上一頁", callback_data: `m:${safePage - 1}` });
-  navRow.push({ text: `第 ${safePage + 1}/${totalPages} 頁`, callback_data: "noop" });
-  if (safePage + 1 < totalPages) navRow.push({ text: "下一頁 ➡️", callback_data: `m:${safePage + 1}` });
-  keyboard.push(navRow);
 
   const text =
     "📚 <b>Rain Tree 成員推送目錄</b>\n" +

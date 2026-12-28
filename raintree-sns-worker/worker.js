@@ -447,12 +447,11 @@ async function fetchTikTokMedia(link) {
 async function sendSourceButtonReply(env, replyMarkup, replyToMessageId, text = "🔗 Source Link") {
   if (!replyMarkup) return true;
   const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
-  const payload = {
-    chat_id: env.TG_CHAT_ID,
+  const payload = withSendTarget(env, {
     text,
     reply_markup: replyMarkup,
     disable_web_page_preview: true,
-  };
+  });
   if (replyToMessageId) {
     payload.reply_parameters = { message_id: replyToMessageId };
   }
@@ -462,6 +461,7 @@ async function sendSourceButtonReply(env, replyMarkup, replyToMessageId, text = 
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (r.ok) await captureMessageIds(r);
     return r.ok;
   } catch (err) {
     logEvent("telegram_button_reply_error", { error: String(err) });
@@ -486,8 +486,80 @@ const MAX_MEMBER_ARCHIVE = 30;
 const MEMBERS_PER_PAGE = 6;
 const POSTS_PER_PAGE = 5;
 const PINNED_MENU_KV_KEY = "pinned_menu_msg_id";
+const TOPICS_CONFIG_KV_KEY = "topics_config";
 
+let activeSendTarget = { chatId: null, threadId: null };
 let currentSendMessageIds = [];
+
+function getSendChatId(env) {
+  return activeSendTarget.chatId || env.TG_CHAT_ID;
+}
+
+function withSendTarget(env, payload) {
+  const out = { ...payload, chat_id: getSendChatId(env) };
+  if (activeSendTarget.threadId) {
+    out.message_thread_id = activeSendTarget.threadId;
+  }
+  return out;
+}
+
+function appendSendTarget(env, form) {
+  form.append("chat_id", String(getSendChatId(env)));
+  if (activeSendTarget.threadId) {
+    form.append("message_thread_id", String(activeSendTarget.threadId));
+  }
+}
+
+async function loadTopicsConfig(env) {
+  if (!env.STATE_KV) return null;
+  const raw = await env.STATE_KV.get(TOPICS_CONFIG_KV_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.chatId && parsed.threads) return parsed;
+  } catch {
+    // ignore malformed config
+  }
+  return null;
+}
+
+async function prepareSendTarget(env, tag, topicsConfig) {
+  const cfg = topicsConfig !== undefined ? topicsConfig : await loadTopicsConfig(env);
+  if (cfg && cfg.chatId) {
+    const threadId = cfg.threads?.[tag] || null;
+    activeSendTarget = { chatId: cfg.chatId, threadId };
+    return { chatId: cfg.chatId, threadId, mirrorToGeneral: Boolean(threadId) };
+  }
+  activeSendTarget = { chatId: env.TG_CHAT_ID, threadId: null };
+  return { chatId: env.TG_CHAT_ID, threadId: null, mirrorToGeneral: false };
+}
+
+async function mirrorToGeneralTopic(env, chatId, messageIds) {
+  const ids = (Array.isArray(messageIds) ? messageIds : [])
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  if (!chatId || !ids.length) return;
+  if (ids.length > 1) {
+    const r = await tgApi(env, "copyMessages", {
+      chat_id: chatId,
+      from_chat_id: chatId,
+      message_ids: ids.slice(0, 100),
+    });
+    if (!r.ok) {
+      logEvent("topics_mirror_failed", { count: ids.length, status: r.status, description: r.data?.description || "" });
+    }
+  } else {
+    const r = await tgApi(env, "copyMessage", {
+      chat_id: chatId,
+      from_chat_id: chatId,
+      message_id: ids[0],
+    });
+    if (!r.ok) {
+      logEvent("topics_mirror_failed", { count: 1, status: r.status, description: r.data?.description || "" });
+    }
+  }
+}
 
 function resetSendMessageIds() {
   currentSendMessageIds = [];
@@ -575,7 +647,7 @@ async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, reply
     const r = await fetch(`${apiBase}/sendMediaGroup`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, media }),
+      body: JSON.stringify(withSendTarget(env, { media })),
     });
     if (r.ok) {
       const data = await r.json().catch(() => null);
@@ -590,7 +662,7 @@ async function sendTelegramMediaGroup(env, mediaItems, caption, extraText, reply
   // Fallback：當 Telegram 直抓 URL 失敗（如 WEBPAGE_CURL_FAILED），改由 Worker 下載全部媒體再以 attach:// 上傳相簿
   try {
     const form = new FormData();
-    form.append("chat_id", env.TG_CHAT_ID);
+    appendSendTarget(env, form);
     const attachedMedia = [];
     for (let i = 0; i < capped.length; i++) {
       const m = capped[i];
@@ -705,12 +777,11 @@ async function sendTelegram(env, item, target) {
     const endpoint = isVideo ? "sendVideo" : "sendPhoto";
     const captionForMedia = fitsCaption ? fullText : headerLines.join("\n");
     try {
-      const payload = {
-        chat_id: env.TG_CHAT_ID,
+      const payload = withSendTarget(env, {
         [isVideo ? "video" : "photo"]: first.url,
         caption: captionForMedia,
         parse_mode: "HTML",
-      };
+      });
       if (isVideo) payload.supports_streaming = true;
       if (fitsCaption && replyMarkup) {
         payload.reply_markup = replyMarkup;
@@ -746,7 +817,7 @@ async function sendTelegram(env, item, target) {
             const buf = await vRes.arrayBuffer();
             if (buf.byteLength > 0 && buf.byteLength <= MAX_VIDEO_UPLOAD_BYTES) {
               const form = new FormData();
-              form.append("chat_id", env.TG_CHAT_ID);
+              appendSendTarget(env, form);
               form.append("caption", captionForMedia);
               form.append("parse_mode", "HTML");
               form.append("supports_streaming", "true");
@@ -786,7 +857,7 @@ async function sendTelegram(env, item, target) {
               const mime = (pRes.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
               const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
               const form = new FormData();
-              form.append("chat_id", env.TG_CHAT_ID);
+              appendSendTarget(env, form);
               form.append("caption", captionForMedia);
               form.append("parse_mode", "HTML");
               if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
@@ -813,12 +884,11 @@ async function sendTelegram(env, item, target) {
     // 影片完全失敗時，若 RSSHub 有縮圖就補送縮圖
     if (isVideo && rssImages.length) {
       try {
-        const payload = {
-          chat_id: env.TG_CHAT_ID,
+        const payload = withSendTarget(env, {
           photo: rssImages[0],
           caption: captionForMedia,
           parse_mode: "HTML",
-        };
+        });
         if (fitsCaption && replyMarkup) payload.reply_markup = replyMarkup;
         const r = await fetch(`${apiBase}/sendPhoto`, {
           method: "POST",
@@ -995,12 +1065,17 @@ async function runCheck(env, runAll = false) {
     newItems.reverse();
 
     let pushed = 0;
+    const topicsCfg = newItems.length ? await loadTopicsConfig(env) : null;
     for (const item of newItems) {
+      const routeInfo = await prepareSendTarget(env, target.tag, topicsCfg);
       const ok = await sendTelegram(env, item, target);
       if (ok) {
         seen.unshift(item.id);
         pushed += 1;
         sentCount += 1;
+        if (routeInfo.mirrorToGeneral) {
+          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds);
+        }
         logEvent("tg_pushed", {
           name: target.name,
           platform: target.platform,
@@ -1100,7 +1175,7 @@ async function sendTelegramStory(env, story) {
       if (mRes.ok) {
         const buf = await mRes.arrayBuffer();
         const form = new FormData();
-        form.append("chat_id", env.TG_CHAT_ID);
+        appendSendTarget(env, form);
         form.append("caption", caption);
         form.append("parse_mode", "HTML");
         if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
@@ -1131,9 +1206,12 @@ async function sendTelegramStory(env, story) {
     // Fallback: 直接傳 URL
     try {
       const endpoint = isVideo ? "sendVideo" : "sendPhoto";
-      const payload = isVideo
-        ? { chat_id: env.TG_CHAT_ID, video: mediaUrl, caption, parse_mode: "HTML" }
-        : { chat_id: env.TG_CHAT_ID, photo: mediaUrl, caption, parse_mode: "HTML" };
+      const payload = withSendTarget(
+        env,
+        isVideo
+          ? { video: mediaUrl, caption, parse_mode: "HTML" }
+          : { photo: mediaUrl, caption, parse_mode: "HTML" },
+      );
       if (replyMarkup) payload.reply_markup = replyMarkup;
       const r = await fetch(`${apiBase}/${endpoint}`, {
         method: "POST",
@@ -1153,7 +1231,7 @@ async function sendTelegramStory(env, story) {
 
   // 最後保底只送文字通知
   try {
-    const payload = { chat_id: env.TG_CHAT_ID, text: caption, parse_mode: "HTML", disable_web_page_preview: true };
+    const payload = withSendTarget(env, { text: caption, parse_mode: "HTML", disable_web_page_preview: true });
     if (replyMarkup) payload.reply_markup = replyMarkup;
     const r = await fetch(`${apiBase}/sendMessage`, {
       method: "POST",
@@ -1239,15 +1317,20 @@ async function runStoriesCheck(env, seedOnly = false) {
       }
     }
   } else {
+    const topicsCfg = await loadTopicsConfig(env);
     for (const s of stories) {
       const sid = String(s.id || s.code || "");
       if (!sid || seen.includes(sid)) continue;
+      const username = String(s.creator_username || s.user?.username || s.username || "").toLowerCase();
+      const info = IG_STORY_USERS[username] || { name: username, tag: username };
+      const routeInfo = await prepareSendTarget(env, info.tag, topicsCfg);
       const ok = await sendTelegramStory(env, s);
       if (ok) {
         seen.push(sid);
         pushed += 1;
-        const username = String(s.creator_username || s.user?.username || s.username || "").toLowerCase();
-        const info = IG_STORY_USERS[username] || { name: username, tag: username };
+        if (routeInfo.mirrorToGeneral) {
+          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds);
+        }
         const takenTs = s.taken_at_ts || s.taken_at;
         const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
         logEvent("tg_pushed", {
@@ -1425,12 +1508,11 @@ async function sendLongTelegramText(env, text, replyMarkup, replyToMessageId) {
     const isFirst = i === 0;
     const isLast = i === chunks.length - 1;
     try {
-      const htmlPayload = {
-        chat_id: env.TG_CHAT_ID,
+      const htmlPayload = withSendTarget(env, {
         text: chunk,
         parse_mode: "HTML",
         disable_web_page_preview: true,
-      };
+      });
       if (isFirst && replyToMessageId) htmlPayload.reply_parameters = { message_id: replyToMessageId };
       if (isLast && replyMarkup) htmlPayload.reply_markup = replyMarkup;
 
@@ -1440,7 +1522,7 @@ async function sendLongTelegramText(env, text, replyMarkup, replyToMessageId) {
         body: JSON.stringify(htmlPayload),
       });
       if (!r.ok && r.status === 400) {
-        const plainPayload = { chat_id: env.TG_CHAT_ID, text: chunk, disable_web_page_preview: true };
+        const plainPayload = withSendTarget(env, { text: chunk, disable_web_page_preview: true });
         if (isFirst && replyToMessageId) plainPayload.reply_parameters = { message_id: replyToMessageId };
         if (isLast && replyMarkup) plainPayload.reply_markup = replyMarkup;
         r = await fetch(url, {
@@ -1537,7 +1619,7 @@ async function sendTelegramIgPost(env, post) {
       if (mRes.ok) {
         const buf = await mRes.arrayBuffer();
         const form = new FormData();
-        form.append("chat_id", env.TG_CHAT_ID);
+        appendSendTarget(env, form);
         form.append("caption", captionForPhoto);
         form.append("parse_mode", "HTML");
         if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
@@ -1557,12 +1639,11 @@ async function sendTelegramIgPost(env, post) {
 
     if (!photoSent) {
       try {
-        const payload = {
-          chat_id: env.TG_CHAT_ID,
+        const payload = withSendTarget(env, {
           photo: imgUrl,
           caption: captionForPhoto,
           parse_mode: "HTML",
-        };
+        });
         if (fitsCaption && replyMarkup) payload.reply_markup = replyMarkup;
         const r = await fetch(`${apiBase}/sendPhoto`, {
           method: "POST",
@@ -1654,15 +1735,20 @@ async function runIgPostsCheck(env, seedOnly = false) {
       }
     }
   } else {
+    const topicsCfg = await loadTopicsConfig(env);
     for (const p of posts) {
       const pid = String(p.id || p.code || "");
       if (!pid || seen.includes(pid)) continue;
+      const username = String(p.scraped_username || p.user?.username || "").toLowerCase();
+      const info = IG_STORY_USERS[username] || { name: username, tag: username };
+      const routeInfo = await prepareSendTarget(env, info.tag, topicsCfg);
       const ok = await sendTelegramIgPost(env, p);
       if (ok) {
         seen.push(pid);
         pushed += 1;
-        const username = String(p.scraped_username || p.user?.username || "").toLowerCase();
-        const info = IG_STORY_USERS[username] || { name: username, tag: username };
+        if (routeInfo.mirrorToGeneral) {
+          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds);
+        }
         const takenTs = p.taken_at;
         const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
         const cap = typeof p.caption === "string" ? p.caption.trim() : (p.caption?.text || "").trim();
@@ -1788,6 +1874,9 @@ async function replayAllMemberPosts(env, targetChatId, memberIdx) {
   }
   allMsgIds.sort((a, b) => a - b);
 
+  const topicsCfg = await loadTopicsConfig(env);
+  const fromChatId = topicsCfg?.chatId || env.TG_CHAT_ID;
+
   let copiedOk = false;
   if (allMsgIds.length) {
     copiedOk = true;
@@ -1795,7 +1884,7 @@ async function replayAllMemberPosts(env, targetChatId, memberIdx) {
       const chunk = allMsgIds.slice(i, i + 50);
       const r = await tgApi(env, "copyMessages", {
         chat_id: targetChatId,
-        from_chat_id: env.TG_CHAT_ID,
+        from_chat_id: fromChatId,
         message_ids: chunk,
       });
       if (!r.ok) {
@@ -1813,14 +1902,14 @@ async function replayAllMemberPosts(env, targetChatId, memberIdx) {
       if (ids.length > 1) {
         const r = await tgApi(env, "copyMessages", {
           chat_id: targetChatId,
-          from_chat_id: env.TG_CHAT_ID,
+          from_chat_id: fromChatId,
           message_ids: ids,
         });
         if (r.ok) continue;
       } else if (ids.length === 1) {
         const r = await tgApi(env, "copyMessage", {
           chat_id: targetChatId,
-          from_chat_id: env.TG_CHAT_ID,
+          from_chat_id: fromChatId,
           message_id: ids[0],
         });
         if (r.ok) continue;
@@ -1847,20 +1936,127 @@ async function replayAllMemberPosts(env, targetChatId, memberIdx) {
   return { ok: true, count: list.length };
 }
 
+async function setupForumTopics(env, msg) {
+  const chat = msg.chat;
+  const chatId = chat.id;
+  const replyThreadId = msg.message_thread_id || undefined;
+  const reply = (text) => {
+    const payload = { chat_id: chatId, text, parse_mode: "HTML" };
+    if (replyThreadId) payload.message_thread_id = replyThreadId;
+    return tgApi(env, "sendMessage", payload);
+  };
+
+  // 驗證管理員權限（支援匿名管理員）
+  const isAnonAdmin = msg.sender_chat?.id === chatId || msg.from?.id === 1087968824;
+  if (!isAnonAdmin) {
+    const userId = msg.from?.id;
+    if (!userId) return;
+    const cm = await tgApi(env, "getChatMember", { chat_id: chatId, user_id: userId });
+    const status = cm.data?.result?.status;
+    if (status !== "creator" && status !== "administrator") {
+      await reply("❌ 只有群組管理員可以執行 /setup_topics。");
+      return;
+    }
+  }
+
+  if (!chat.is_forum) {
+    await reply(
+      "⚠️ 此群組尚未開啟「話題（Topics）」功能。\n" +
+      "請先在群組設定開啟「話題（Topics）」，確認已把本 Bot 設為管理員並勾選「管理話題（Manage Topics）」，然後再輸入 /setup_topics。",
+    );
+    return;
+  }
+
+  await reply("⚙️ 正在設定「📋 全部動態」及建立 16 位成員專屬話題，請稍候約 10 秒…");
+
+  const renameRes = await tgApi(env, "editGeneralForumTopic", {
+    chat_id: chatId,
+    name: "📋 全部動態",
+  });
+
+  const existing = await loadTopicsConfig(env);
+  const threads = existing && String(existing.chatId) === String(chatId) ? { ...(existing.threads || {}) } : {};
+
+  let created = 0;
+  let reused = 0;
+  const failed = [];
+  const members = MEMBER_LIST.slice(1); // 16 位成員（不含 Rain Tree 公式）
+
+  for (const m of members) {
+    if (threads[m.tag]) {
+      reused += 1;
+      continue;
+    }
+    const res = await tgApi(env, "createForumTopic", {
+      chat_id: chatId,
+      name: m.name,
+    });
+    const tid = res.data?.result?.message_thread_id;
+    if (res.ok && tid) {
+      threads[m.tag] = tid;
+      created += 1;
+    } else {
+      failed.push(`${m.name} (${res.data?.description || res.status})`);
+    }
+    await sleep(350);
+  }
+
+  const config = {
+    chatId,
+    title: chat.title || "",
+    threads,
+    updatedAt: new Date().toISOString(),
+  };
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(TOPICS_CONFIG_KV_KEY, JSON.stringify(config));
+  }
+
+  const lines = [
+    "✅ <b>Rain Tree 話題群組設定完成！</b>",
+    "",
+    `• 一般話題改名「📋 全部動態」：${renameRes.ok ? "成功" : `略過（${escapeHtml(renameRes.data?.description || "已設定或權限不足")}）`}`,
+    `• 成員專屬話題：新建 ${created} 個、沿用 ${reused} 個（共 ${Object.keys(threads).length} / ${members.length} 位）`,
+    "",
+    "📌 <b>之後推送規則：</b>",
+    "• 16 位成員的新動態 → 自動發到<b>該成員專屬話題</b>，並同步複製一份到「<b>📋 全部動態</b>」",
+    "• Rain Tree（公式）新動態 → 直接發到「<b>📋 全部動態</b>」",
+  ];
+  if (failed.length) {
+    lines.push("", `⚠️ 以下話題建立失敗（可再執行 /setup_topics 補建）：\n${escapeHtml(failed.join("\n"))}`);
+  }
+
+  // 總結直接發到「📋 全部動態」（General 話題）
+  await tgApi(env, "sendMessage", {
+    chat_id: chatId,
+    text: lines.join("\n"),
+    parse_mode: "HTML",
+  });
+}
+
 async function handleTelegramWebhook(env, update) {
   if (!env.TG_BOT_TOKEN || !update || typeof update !== "object") return;
 
-  if (update.message && update.message.chat?.type === "private") {
-    const chatId = update.message.chat.id;
+  if (update.message) {
+    const chatType = update.message.chat?.type;
     const text = String(update.message.text || "").trim();
-    if (/^\/(start|menu|members)\b/i.test(text)) {
-      const view = renderMemberMenu();
-      await tgApi(env, "sendMessage", {
-        chat_id: chatId,
-        text: view.text,
-        parse_mode: "HTML",
-        reply_markup: view.reply_markup,
-      });
+
+    if ((chatType === "supergroup" || chatType === "group") && /^\/setup_topics(?:@\w+)?\b/i.test(text)) {
+      await setupForumTopics(env, update.message);
+      return;
+    }
+
+    if (chatType === "private") {
+      const chatId = update.message.chat.id;
+      if (/^\/(start|menu|members)\b/i.test(text)) {
+        const view = renderMemberMenu();
+        await tgApi(env, "sendMessage", {
+          chat_id: chatId,
+          text: view.text,
+          parse_mode: "HTML",
+          reply_markup: view.reply_markup,
+        });
+      }
+      return;
     }
     return;
   }
@@ -2004,10 +2200,19 @@ export default {
       const raw = env.STATE_KV ? await env.STATE_KV.get(STATUS_KV_KEY) : null;
       const storiesRaw = env.STATE_KV ? await env.STATE_KV.get(STORIES_STATUS_KV_KEY) : null;
       const igPostsRaw = env.STATE_KV ? await env.STATE_KV.get(IG_POSTS_STATUS_KV_KEY) : null;
+      const topicsCfg = await loadTopicsConfig(env);
       return Response.json({
         feeds: raw ? JSON.parse(raw) : { message: "尚未執行過檢查" },
         stories: storiesRaw ? JSON.parse(storiesRaw) : { message: "尚未執行過 Story 檢查" },
         igPosts: igPostsRaw ? JSON.parse(igPostsRaw) : { message: "尚未執行過 IG 貼文檢查" },
+        topics: topicsCfg
+          ? {
+              chatId: topicsCfg.chatId,
+              title: topicsCfg.title || "",
+              memberTopicsCount: Object.keys(topicsCfg.threads || {}).length,
+              updatedAt: topicsCfg.updatedAt,
+            }
+          : null,
       });
     }
     if (url.pathname === "/logs") {

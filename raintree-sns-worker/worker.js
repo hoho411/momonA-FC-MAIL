@@ -2387,6 +2387,15 @@ async function migrateOldPostsBatch(env, items) {
   return { ok: copied === Math.min(items.length, 20), copied, total: Math.min(items.length, 20), results };
 }
 
+function isAuthorizedAdmin(request, env) {
+  const secret = String(env.ADMIN_SECRET || "").trim();
+  if (!secret) return false;
+  const auth = request.headers.get("authorization") || "";
+  if (auth === `Bearer ${secret}`) return true;
+  const url = new URL(request.url);
+  return url.searchParams.get("key") === secret;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -2394,6 +2403,12 @@ export default {
       const update = await request.json().catch(() => null);
       if (update) await handleTelegramWebhook(env, update);
       return Response.json({ ok: true });
+    }
+    if (url.pathname === "/") {
+      return Response.json({ service: "raintree-sns-bot", ok: true });
+    }
+    if (!isAuthorizedAdmin(request, env)) {
+      return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
     }
     if (url.pathname === "/setup-webhook" && url.searchParams.get("confirm") === "1") {
       return Response.json(await setupTelegramWebhook(env, url.origin));

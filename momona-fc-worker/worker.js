@@ -619,9 +619,27 @@ async function checkMomonaMail(env) {
   return { ok: true, count: processed.length, processed };
 }
 
+function isAuthorizedAdmin(request, env) {
+  const secret = String(env.ADMIN_SECRET || "").trim();
+  if (!secret) return false;
+  const auth = request.headers.get("authorization") || "";
+  if (auth === `Bearer ${secret}`) return true;
+  const url = new URL(request.url);
+  return url.searchParams.get("key") === secret;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === "/") {
+      return new Response("Momona FC Mail Worker is active.", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    if (!isAuthorizedAdmin(request, env)) {
+      return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+    }
 
     // 唯讀連通性測試：檢查 Cloudflare Worker IP 是否會被 api.takanekofc.com 擋走
     if (url.pathname === "/probe") {

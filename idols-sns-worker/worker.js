@@ -1424,9 +1424,24 @@ async function runIgPostsCheck(env, seedOnly = false) {
   return summary;
 }
 
+function isAuthorizedAdmin(request, env) {
+  const secret = String(env.ADMIN_SECRET || "").trim();
+  if (!secret) return false;
+  const auth = request.headers.get("authorization") || "";
+  if (auth === `Bearer ${secret}`) return true;
+  const url = new URL(request.url);
+  return url.searchParams.get("key") === secret;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/") {
+      return Response.json({ service: "idols-sns-bot", ok: true });
+    }
+    if (!isAuthorizedAdmin(request, env)) {
+      return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+    }
     if (url.pathname === "/status") {
       const raw = env.STATE_KV ? await env.STATE_KV.get(STATUS_KV_KEY) : null;
       const storiesRaw = env.STATE_KV ? await env.STATE_KV.get(STORIES_STATUS_KV_KEY) : null;

@@ -21,6 +21,6 @@
     }
   ],
   "vars": {
-    "RSSHUB_BASE_URLS": "https://rsshub.cups.moe,https://rsshub.ktachibana.party"
+    "RSSHUB_BASE_URLS": "https://rsshub.ktachibana.party"
   }
 }

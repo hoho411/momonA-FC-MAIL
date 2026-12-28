@@ -196,7 +196,7 @@ function sleep(ms) {
 }
 
 function getRssHubBases(env) {
-  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.cups.moe,https://rsshub.ktachibana.party";
+  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.ktachibana.party";
   return raw
     .split(",")
     .map((s) => s.trim().replace(/\/+$/, ""))
@@ -334,21 +334,30 @@ async function fetchFeedFromRssHub(bases, route) {
   const errors = [];
   for (const base of bases) {
     const url = `${base}${route}`;
-    try {
-      const res = await fetch(url, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (compatible; IdolsSNSBot/1.0)",
-          Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-        },
-        signal: AbortSignal.timeout(18000),
-      });
-      const text = await res.text();
-      if (res.ok && (text.includes("<rss") || text.includes("<feed"))) {
-        return { ok: true, base, items: parseRssOrAtom(text) };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (compatible; IdolsSNSBot/1.0)",
+            Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+          },
+          signal: AbortSignal.timeout(18000),
+        });
+        if (res.status === 429 && attempt === 0) {
+          const retryAfter = Math.min(Math.max(Number(res.headers.get("retry-after") || 3), 2), 5);
+          await sleep(retryAfter * 1000);
+          continue;
+        }
+        const text = await res.text();
+        if (res.ok && (text.includes("<rss") || text.includes("<feed"))) {
+          return { ok: true, base, items: parseRssOrAtom(text) };
+        }
+        errors.push(`${base} -> HTTP ${res.status} (${text.slice(0, 80).replace(/\s+/g, " ")})`);
+        break;
+      } catch (err) {
+        errors.push(`${base} -> ${err}`);
+        break;
       }
-      errors.push(`${base} -> HTTP ${res.status} (${text.slice(0, 80).replace(/\s+/g, " ")})`);
-    } catch (err) {
-      errors.push(`${base} -> ${err}`);
     }
   }
   return { ok: false, errors };
@@ -438,6 +447,27 @@ async function fetchTikTokMedia(link) {
       return null;
     } catch (err) {
       lastFail = { link: cleanLink, error: String(err), attempt: attempt + 1 };
+    }
+  }
+  // 備用方案：當 tikwm JSON API 撞共享 IP 每日上限時，直接改用 tikwm 影片直鏈（不受 JSON API 每日限額影響）
+  const vidMatch = cleanLink.match(/\/video\/(\d+)/i);
+  if (vidMatch) {
+    const vid = vidMatch[1];
+    const directUrl = `https://www.tikwm.com/video/media/play/${vid}.mp4`;
+    try {
+      const head = await fetch(directUrl, {
+        method: "HEAD",
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+        signal: AbortSignal.timeout(12000),
+      });
+      const ct = (head.headers.get("content-type") || "").toLowerCase();
+      const cl = Number(head.headers.get("content-length") || 0);
+      if (head.ok && ct.startsWith("video/")) {
+        logEvent("tiktok_direct_fallback_ok", { vid, size: cl });
+        return [{ type: "video", url: directUrl, size: cl, id: vid }];
+      }
+    } catch (err) {
+      logEvent("tiktok_direct_fallback_error", { vid, error: String(err) });
     }
   }
   if (lastFail) logEvent("tiktok_resolve_failed", lastFail);
@@ -2082,7 +2112,7 @@ async function setupForumTopics(env, msg) {
     return;
   }
 
-  await reply("⚙️ 正在設定「📋 全部動態」及建立 16 位成員專屬話題，請稍候約 10 秒…");
+  await reply("⚙️ 正在設定「📋 全部動態」及建立官方＋16 位成員專屬話題（共 18 個分區），請稍候約 10 秒…");
 
   const renameRes = await tgApi(env, "editGeneralForumTopic", {
     chat_id: chatId,
@@ -2095,7 +2125,7 @@ async function setupForumTopics(env, msg) {
   let created = 0;
   let reused = 0;
   const failed = [];
-  const members = MEMBER_LIST.slice(1); // 16 位成員（不含 Rain Tree 公式）
+  const members = MEMBER_LIST; // 官方 + 16 位成員（共 17 個專屬話題 + 1 個全部動態）
   const { map: styleMap } = await resolveTopicIconMap(env, members);
 
   for (const m of members) {

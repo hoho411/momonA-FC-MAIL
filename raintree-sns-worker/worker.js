@@ -1936,6 +1936,120 @@ async function replayAllMemberPosts(env, targetChatId, memberIdx) {
   return { ok: true, count: list.length };
 }
 
+const MEMBER_TOPIC_STYLE = {
+  朝宮日向: { prefix: "💚", iconColor: 0x8eee98, emojis: ["💚", "🍀", "🌿", "🌲", "🌱", "⭐"] },
+  綾瀬ことり: { prefix: "💜", iconColor: 0xcb86db, emojis: ["💜", "🔮", "🦄", "🎵", "🎶", "⭐"] },
+  市原紬希: { prefix: "💛🤍", iconColor: 0xffd67e, emojis: ["💛", "⭐", "🌟", "✨", "⚡", "🏆"] },
+  遠藤莉乃: { prefix: "🩷🩵", iconColor: 0xff93b2, emojis: ["💗", "💖", "🌸", "🍓", "🎀", "❤"] },
+  片瀬真花: { prefix: "🩷🧡", iconColor: 0xff93b2, emojis: ["🧡", "🌺", "🌷", "🔥", "💖", "⭐"] },
+  加藤柊: { prefix: "❤️", iconColor: 0xfb6f5f, emojis: ["❤", "❤️", "🔥", "🌹", "🍎", "🎈"] },
+  佐藤莉華: { prefix: "🤍", iconColor: 0x6fb9f0, emojis: ["🤍", "❄", "❄️", "💎", "☁", "✨"] },
+  鈴野みお: { prefix: "🩷🤍", iconColor: 0xff93b2, emojis: ["🌸", "🎀", "🐰", "💗", "✨", "💖"] },
+  永瀬真梨: { prefix: "🩷❤️", iconColor: 0xfb6f5f, emojis: ["🌷", "🍓", "🌹", "❤", "❤️", "🔥"] },
+  仲俣美希: { prefix: "💛🧡", iconColor: 0xffd67e, emojis: ["🌻", "🍋", "⚡", "💛", "🧡", "🌟"] },
+  新野楓果: { prefix: "❤️🩵", iconColor: 0xfb6f5f, emojis: ["🍁", "🎈", "🎯", "🔥", "❤", "💎"] },
+  橋本真希: { prefix: "🩵", iconColor: 0x6fb9f0, emojis: ["💎", "💧", "❄", "💙", "🌊", "⭐"] },
+  葉山莉瑚: { prefix: "💚🤍", iconColor: 0x8eee98, emojis: ["🍀", "🌱", "🌿", "💚", "🌲", "✨"] },
+  水野乃愛: { prefix: "🩷🩷", iconColor: 0xff93b2, emojis: ["💖", "💞", "💕", "💗", "🎀", "🌸"] },
+  百瀬紗菜: { prefix: "🌸", iconColor: 0xff93b2, emojis: ["🍑", "🌸", "🌷", "🌺", "💗", "🎀"] },
+  吉川海未: { prefix: "💙💜", iconColor: 0x6fb9f0, emojis: ["🌊", "💙", "🐳", "🔮", "💜", "💎"] },
+};
+
+function normalizeEmojiKey(e) {
+  return String(e || "").replace(/\uFE0F/g, "");
+}
+
+async function resolveTopicIconMap(env, members) {
+  const res = await tgApi(env, "getForumTopicIconStickers", {});
+  const stickers = Array.isArray(res.data?.result) ? res.data.result : [];
+  const byEmoji = new Map();
+  for (const s of stickers) {
+    if (!s?.custom_emoji_id) continue;
+    const key = normalizeEmojiKey(s.emoji);
+    if (key && !byEmoji.has(key)) byEmoji.set(key, s);
+  }
+
+  const usedIds = new Set();
+  const result = {};
+  let fallbackIdx = 0;
+
+  for (const m of members) {
+    const style = MEMBER_TOPIC_STYLE[m.tag] || { prefix: "✨", iconColor: 0x6fb9f0, emojis: ["⭐"] };
+    let chosen = null;
+    for (const em of style.emojis) {
+      const candidate = byEmoji.get(normalizeEmojiKey(em));
+      if (candidate && !usedIds.has(candidate.custom_emoji_id)) {
+        chosen = candidate;
+        break;
+      }
+    }
+    if (!chosen) {
+      for (const em of style.emojis) {
+        const candidate = byEmoji.get(normalizeEmojiKey(em));
+        if (candidate) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+    if (!chosen && stickers.length) {
+      while (fallbackIdx < stickers.length && usedIds.has(stickers[fallbackIdx].custom_emoji_id)) {
+        fallbackIdx += 1;
+      }
+      chosen = stickers[fallbackIdx % stickers.length];
+      fallbackIdx += 1;
+    }
+    if (chosen) usedIds.add(chosen.custom_emoji_id);
+    result[m.tag] = {
+      name: `${style.prefix} ${m.name}`,
+      iconColor: style.iconColor,
+      iconCustomEmojiId: chosen?.custom_emoji_id || null,
+      iconEmoji: chosen?.emoji || null,
+    };
+  }
+  return { stickersCount: stickers.length, map: result };
+}
+
+async function styleExistingTopics(env) {
+  const cfg = await loadTopicsConfig(env);
+  if (!cfg || !cfg.chatId || !cfg.threads) {
+    return { ok: false, error: "尚未設定話題群組，請先在群組執行 /setup_topics" };
+  }
+  const members = MEMBER_LIST.slice(1);
+  const { stickersCount, map } = await resolveTopicIconMap(env, members);
+  const results = [];
+  let updated = 0;
+
+  for (const m of members) {
+    const threadId = cfg.threads[m.tag];
+    if (!threadId) {
+      results.push({ member: m.name, ok: false, error: "missing threadId" });
+      continue;
+    }
+    const st = map[m.tag];
+    const payload = {
+      chat_id: cfg.chatId,
+      message_thread_id: threadId,
+      name: st.name,
+    };
+    if (st.iconCustomEmojiId) {
+      payload.icon_custom_emoji_id = st.iconCustomEmojiId;
+    }
+    const r = await tgApi(env, "editForumTopic", payload);
+    const ok = r.ok || String(r.data?.description || "").includes("TOPIC_NOT_MODIFIED");
+    if (ok) updated += 1;
+    results.push({
+      member: m.name,
+      topicName: st.name,
+      iconEmoji: st.iconEmoji,
+      ok,
+      description: r.ok ? "updated" : r.data?.description || String(r.status),
+    });
+    await sleep(350);
+  }
+  return { ok: updated === members.length, chatId: cfg.chatId, stickersCount, updated, total: members.length, results };
+}
+
 async function setupForumTopics(env, msg) {
   const chat = msg.chat;
   const chatId = chat.id;
@@ -1981,16 +2095,21 @@ async function setupForumTopics(env, msg) {
   let reused = 0;
   const failed = [];
   const members = MEMBER_LIST.slice(1); // 16 位成員（不含 Rain Tree 公式）
+  const { map: styleMap } = await resolveTopicIconMap(env, members);
 
   for (const m of members) {
+    const st = styleMap[m.tag];
     if (threads[m.tag]) {
       reused += 1;
       continue;
     }
-    const res = await tgApi(env, "createForumTopic", {
+    const payload = {
       chat_id: chatId,
-      name: m.name,
-    });
+      name: st?.name || m.name,
+      icon_color: st?.iconColor || 0x6fb9f0,
+    };
+    if (st?.iconCustomEmojiId) payload.icon_custom_emoji_id = st.iconCustomEmojiId;
+    const res = await tgApi(env, "createForumTopic", payload);
     const tid = res.data?.result?.message_thread_id;
     if (res.ok && tid) {
       threads[m.tag] = tid;
@@ -2195,6 +2314,9 @@ export default {
     if (url.pathname === "/pin-menu" && url.searchParams.get("confirm") === "1") {
       const force = url.searchParams.get("force") === "1";
       return Response.json(await pinChannelMenu(env, force));
+    }
+    if (url.pathname === "/style-topics" && url.searchParams.get("confirm") === "1") {
+      return Response.json(await styleExistingTopics(env));
     }
     if (url.pathname === "/status") {
       const raw = env.STATE_KV ? await env.STATE_KV.get(STATUS_KV_KEY) : null;

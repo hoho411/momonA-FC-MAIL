@@ -332,35 +332,32 @@ function formatHkTime(rawDate) {
 
 async function fetchFeedFromRssHub(bases, route) {
   const errors = [];
+  let rateLimited = false;
   for (const base of bases) {
     const url = `${base}${route}`;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await fetch(url, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (compatible; IdolsSNSBot/1.0)",
-            Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-          },
-          signal: AbortSignal.timeout(18000),
-        });
-        if (res.status === 429 && attempt === 0) {
-          const retryAfter = Math.min(Math.max(Number(res.headers.get("retry-after") || 3), 2), 5);
-          await sleep(retryAfter * 1000);
-          continue;
-        }
-        const text = await res.text();
-        if (res.ok && (text.includes("<rss") || text.includes("<feed"))) {
-          return { ok: true, base, items: parseRssOrAtom(text) };
-        }
-        errors.push(`${base} -> HTTP ${res.status} (${text.slice(0, 80).replace(/\s+/g, " ")})`);
-        break;
-      } catch (err) {
-        errors.push(`${base} -> ${err}`);
-        break;
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; IdolsSNSBot/1.0)",
+          Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+        signal: AbortSignal.timeout(18000),
+      });
+      if (res.status === 429) {
+        rateLimited = true;
+        errors.push(`${base} -> HTTP 429 ()`);
+        continue;
       }
+      const text = await res.text();
+      if (res.ok && (text.includes("<rss") || text.includes("<feed"))) {
+        return { ok: true, base, items: parseRssOrAtom(text) };
+      }
+      errors.push(`${base} -> HTTP ${res.status} (${text.slice(0, 80).replace(/\s+/g, " ")})`);
+    } catch (err) {
+      errors.push(`${base} -> ${err}`);
     }
   }
-  return { ok: false, errors };
+  return { ok: false, rateLimited, errors };
 }
 
 function escapeHtml(str) {
@@ -1021,6 +1018,7 @@ async function runCheck(env, runAll = false) {
   const results = [];
   let sentCount = 0;
   const newlyFailedKeys = [];
+  let consecutive429 = 0;
 
   for (let idx = 0; idx < activeTargets.length; idx++) {
     const target = activeTargets[idx];
@@ -1047,8 +1045,25 @@ async function runCheck(env, runAll = false) {
         retried: Boolean(target._retried),
         errors: feedRes.errors,
       });
+      if (feedRes.rateLimited) {
+        consecutive429 += 1;
+        if (!runAll && consecutive429 >= 2 && idx + 1 < activeTargets.length) {
+          for (let restIdx = idx + 1; restIdx < activeTargets.length; restIdx++) {
+            const rt = activeTargets[restIdx];
+            const rk = `${rt.platform}:${rt.handle}`;
+            if (!retryQueue.includes(rk) && !newlyFailedKeys.includes(rk)) {
+              newlyFailedKeys.push(rk);
+            }
+          }
+          logEvent("feed_batch_429_cooldown", { skipped: activeTargets.length - idx - 1 });
+          break;
+        }
+      } else {
+        consecutive429 = 0;
+      }
       continue;
     }
+    consecutive429 = 0;
 
     const items = feedRes.items;
     if (!items.length) {

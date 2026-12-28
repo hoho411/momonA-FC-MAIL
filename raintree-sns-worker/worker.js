@@ -2300,6 +2300,93 @@ async function pinChannelMenu(env, force = false) {
   return { ok: pinned.ok, messageId, deepLink, pinned: pinned.data };
 }
 
+async function getOldChannelInfo(env) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
+    return { ok: false, error: "missing TG_BOT_TOKEN or TG_CHAT_ID" };
+  }
+  const r = await tgApi(env, "getChat", { chat_id: env.TG_CHAT_ID });
+  if (!r.ok) return { ok: false, status: r.status, error: r.data?.description || "getChat failed" };
+  const c = r.data?.result || {};
+  return {
+    ok: true,
+    type: c.type || "",
+    title: c.title || "",
+    username: c.username || null,
+    isPublic: Boolean(c.username),
+  };
+}
+
+async function copyIdsToTopic(env, fromChatId, toChatId, threadId, ids) {
+  const clean = (Array.isArray(ids) ? ids : [])
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  if (!clean.length) return { ok: false, error: "empty ids" };
+
+  const base = {
+    chat_id: toChatId,
+    from_chat_id: fromChatId,
+    disable_notification: true,
+  };
+  if (threadId) base.message_thread_id = threadId;
+
+  const callCopy = async () => {
+    if (clean.length > 1) {
+      return tgApi(env, "copyMessages", { ...base, message_ids: clean.slice(0, 100) });
+    }
+    return tgApi(env, "copyMessage", { ...base, message_id: clean[0] });
+  };
+
+  let r = await callCopy();
+  if (!r.ok && r.status === 429) {
+    const retryAfter = Math.min(Number(r.data?.parameters?.retry_after || 5), 25);
+    await sleep((retryAfter + 1) * 1000);
+    r = await callCopy();
+  }
+  return r;
+}
+
+async function migrateOldPostsBatch(env, items) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
+    return { ok: false, error: "missing TG_BOT_TOKEN or TG_CHAT_ID" };
+  }
+  const cfg = await loadTopicsConfig(env);
+  if (!cfg || !cfg.chatId || !cfg.threads) {
+    return { ok: false, error: "topics_config not configured" };
+  }
+  if (!Array.isArray(items) || !items.length) {
+    return { ok: false, error: "items must be a non-empty array" };
+  }
+
+  const results = [];
+  let copied = 0;
+  for (const item of items.slice(0, 20)) {
+    const tag = String(item?.tag || "").trim();
+    const ids = Array.isArray(item?.messageIds) ? item.messageIds : [];
+    const threadId = tag && cfg.threads[tag] ? cfg.threads[tag] : null;
+    const mirror = Boolean(threadId) && item?.mirror !== false;
+
+    const r1 = await copyIdsToTopic(env, env.TG_CHAT_ID, cfg.chatId, threadId, ids);
+    let r2 = null;
+    if (r1.ok && mirror) {
+      await sleep(800);
+      r2 = await copyIdsToTopic(env, env.TG_CHAT_ID, cfg.chatId, null, ids);
+    }
+    if (r1.ok) copied += 1;
+    results.push({
+      tag: tag || "RainTree",
+      ids,
+      threadId,
+      ok: r1.ok,
+      mirrorOk: r2 ? r2.ok : null,
+      error: r1.ok ? null : r1.data?.description || String(r1.status),
+      mirrorError: r2 && !r2.ok ? r2.data?.description || String(r2.status) : null,
+    });
+    await sleep(1200);
+  }
+  return { ok: copied === Math.min(items.length, 20), copied, total: Math.min(items.length, 20), results };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -2317,6 +2404,16 @@ export default {
     }
     if (url.pathname === "/style-topics" && url.searchParams.get("confirm") === "1") {
       return Response.json(await styleExistingTopics(env));
+    }
+    if (url.pathname === "/migrate-old") {
+      if (url.searchParams.get("mode") === "info") {
+        return Response.json(await getOldChannelInfo(env));
+      }
+      if (request.method === "POST" && url.searchParams.get("confirm") === "1") {
+        const body = await request.json().catch(() => null);
+        return Response.json(await migrateOldPostsBatch(env, body?.items || []));
+      }
+      return Response.json({ ok: false, error: "use ?mode=info or POST ?confirm=1" }, { status: 400 });
     }
     if (url.pathname === "/status") {
       const raw = env.STATE_KV ? await env.STATE_KV.get(STATUS_KV_KEY) : null;

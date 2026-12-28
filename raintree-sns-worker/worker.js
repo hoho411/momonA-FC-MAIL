@@ -1937,6 +1937,7 @@ async function replayAllMemberPosts(env, targetChatId, memberIdx) {
 }
 
 const MEMBER_TOPIC_STYLE = {
+  RainTree: { prefix: "🌳", iconColor: 0x8eee98, emojis: ["📢", "📣", "🌳", "⭐", "💎", "🔥"] },
   朝宮日向: { prefix: "💚", iconColor: 0x8eee98, emojis: ["💚", "🍀", "🌿", "🌲", "🌱", "⭐"] },
   綾瀬ことり: { prefix: "💜", iconColor: 0xcb86db, emojis: ["💜", "🔮", "🦄", "🎵", "🎶", "⭐"] },
   市原紬希: { prefix: "💛🤍", iconColor: 0xffd67e, emojis: ["💛", "⭐", "🌟", "✨", "⚡", "🏆"] },
@@ -2387,6 +2388,74 @@ async function migrateOldPostsBatch(env, items) {
   return { ok: copied === Math.min(items.length, 20), copied, total: Math.min(items.length, 20), results };
 }
 
+const MIGRATE_QUEUE_KV_KEY = "migrate_queue";
+
+async function ensureOfficialTopic(env) {
+  const cfg = await loadTopicsConfig(env);
+  if (!cfg || !cfg.chatId || !cfg.threads) {
+    return { ok: false, error: "topics_config not configured" };
+  }
+  const official = MEMBER_LIST[0]; // { name: "Rain Tree（公式）", tag: "RainTree" }
+  if (cfg.threads[official.tag]) {
+    return { ok: true, alreadyExists: true, threadId: cfg.threads[official.tag] };
+  }
+  const { map } = await resolveTopicIconMap(env, [official]);
+  const st = map[official.tag];
+  const payload = {
+    chat_id: cfg.chatId,
+    name: st?.name || `🌳 ${official.name}`,
+    icon_color: st?.iconColor || 0x8eee98,
+  };
+  if (st?.iconCustomEmojiId) payload.icon_custom_emoji_id = st.iconCustomEmojiId;
+  const res = await tgApi(env, "createForumTopic", payload);
+  const tid = res.data?.result?.message_thread_id;
+  if (!res.ok || !tid) {
+    return { ok: false, status: res.status, error: res.data?.description || "createForumTopic failed" };
+  }
+  cfg.threads[official.tag] = tid;
+  cfg.updatedAt = new Date().toISOString();
+  if (env.STATE_KV) {
+    await env.STATE_KV.put(TOPICS_CONFIG_KV_KEY, JSON.stringify(cfg));
+  }
+  return { ok: true, created: true, threadId: tid, topicName: payload.name, iconEmoji: st?.iconEmoji || null };
+}
+
+async function drainMigrateQueue(env, batchSize = 8) {
+  if (!env.STATE_KV) return null;
+  const raw = await env.STATE_KV.get(MIGRATE_QUEUE_KV_KEY);
+  if (!raw) return null;
+  let queue = [];
+  try {
+    queue = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(queue) || !queue.length) {
+    await env.STATE_KV.delete(MIGRATE_QUEUE_KV_KEY);
+    return null;
+  }
+
+  const batch = queue.slice(0, batchSize);
+  const rest = queue.slice(batchSize);
+  const res = await migrateOldPostsBatch(env, batch);
+
+  if (rest.length > 0) {
+    await env.STATE_KV.put(MIGRATE_QUEUE_KV_KEY, JSON.stringify(rest));
+  } else {
+    await env.STATE_KV.delete(MIGRATE_QUEUE_KV_KEY);
+    const cfg = await loadTopicsConfig(env);
+    if (cfg?.chatId) {
+      await tgApi(env, "sendMessage", {
+        chat_id: cfg.chatId,
+        text: "✅ <b>舊 Channel 全部舊 Post（包括「🌳 Rain Tree（公式）」）已 100% 搬運完成！</b>\n現在可以安全刪除舊 Channel 啦 🎉",
+        parse_mode: "HTML",
+      });
+    }
+  }
+  logEvent("migrate_queue_batch", { copied: res.copied, batch: batch.length, remaining: rest.length });
+  return { copied: res.copied, batch: batch.length, remaining: rest.length };
+}
+
 function isAuthorizedAdmin(request, env) {
   const secret = String(env.ADMIN_SECRET || "").trim();
   if (!secret) return false;
@@ -2420,6 +2489,9 @@ export default {
     if (url.pathname === "/style-topics" && url.searchParams.get("confirm") === "1") {
       return Response.json(await styleExistingTopics(env));
     }
+    if (url.pathname === "/ensure-official-topic" && url.searchParams.get("confirm") === "1") {
+      return Response.json(await ensureOfficialTopic(env));
+    }
     if (url.pathname === "/migrate-old") {
       if (url.searchParams.get("mode") === "info") {
         return Response.json(await getOldChannelInfo(env));
@@ -2435,6 +2507,16 @@ export default {
       const storiesRaw = env.STATE_KV ? await env.STATE_KV.get(STORIES_STATUS_KV_KEY) : null;
       const igPostsRaw = env.STATE_KV ? await env.STATE_KV.get(IG_POSTS_STATUS_KV_KEY) : null;
       const topicsCfg = await loadTopicsConfig(env);
+      const mqRaw = env.STATE_KV ? await env.STATE_KV.get(MIGRATE_QUEUE_KV_KEY) : null;
+      let migrateRemaining = 0;
+      if (mqRaw) {
+        try {
+          const parsed = JSON.parse(mqRaw);
+          if (Array.isArray(parsed)) migrateRemaining = parsed.length;
+        } catch {
+          migrateRemaining = 0;
+        }
+      }
       return Response.json({
         feeds: raw ? JSON.parse(raw) : { message: "尚未執行過檢查" },
         stories: storiesRaw ? JSON.parse(storiesRaw) : { message: "尚未執行過 Story 檢查" },
@@ -2447,6 +2529,7 @@ export default {
               updatedAt: topicsCfg.updatedAt,
             }
           : null,
+        migrateQueueRemaining: migrateRemaining,
       });
     }
     if (url.pathname === "/logs") {
@@ -2511,6 +2594,9 @@ export default {
             retryQueueSize: summary.retryQueueSize,
             sentCount: summary.sentCount,
           });
+
+          // 若尚有舊 Channel 搬運佇列，每次排程自動靜音搬運 8 條（雲端自動完成，不依賴外部機器）
+          await drainMigrateQueue(env, 8);
 
           // IG Stories（每 12 小時）與 IG 貼文（每 4.5 小時）各自獨立計時
           let lastStoriesMs = 0;

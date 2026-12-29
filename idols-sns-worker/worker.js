@@ -265,7 +265,9 @@ async function fetchFeedFromRssHub(bases, route) {
       }
       errors.push(`${base} -> HTTP ${res.status} (${text.slice(0, 80).replace(/\s+/g, " ")})`);
     } catch (err) {
-      errors.push(`${base} -> ${err}`);
+      const msg = String(err);
+      if (msg.includes("Timeout") || msg.includes("AbortError")) rateLimited = true;
+      errors.push(`${base} -> ${msg}`);
     }
   }
   return { ok: false, rateLimited, errors };

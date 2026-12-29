@@ -563,7 +563,7 @@ async function prepareSendTarget(env, tag, topicsConfig) {
   return { chatId: env.TG_CHAT_ID, threadId: null, mirrorToGeneral: false };
 }
 
-async function mirrorToGeneralTopic(env, chatId, messageIds) {
+async function mirrorToGeneralTopic(env, chatId, messageIds, sourceUrl = "") {
   const ids = (Array.isArray(messageIds) ? messageIds : [])
     .map(Number)
     .filter((n) => Number.isInteger(n) && n > 0)
@@ -579,11 +579,14 @@ async function mirrorToGeneralTopic(env, chatId, messageIds) {
       logEvent("topics_mirror_failed", { count: ids.length, status: r.status, description: r.data?.description || "" });
     }
   } else {
-    const r = await tgApi(env, "copyMessage", {
+    const payload = {
       chat_id: chatId,
       from_chat_id: chatId,
       message_id: ids[0],
-    });
+    };
+    const replyMarkup = buildSourceReplyMarkup(sourceUrl);
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    const r = await tgApi(env, "copyMessage", payload);
     if (!r.ok) {
       logEvent("topics_mirror_failed", { count: 1, status: r.status, description: r.data?.description || "" });
     }
@@ -749,7 +752,7 @@ async function sendTelegram(env, item, target) {
 
   const headerLines = [
     escapeHtml(`${meta.icon} #${target.tag} | ${meta.label} 新動態`),
-    escapeHtml(`團體：${target.group}（@${target.handle}）`),
+    `${escapeHtml(`團體：${target.group}（`)}<code>${escapeHtml(`@${target.handle}`)}</code>）`,
   ];
   if (hkTime) headerLines.push(escapeHtml(`📅 ${hkTime}（香港時間）`));
 
@@ -758,7 +761,9 @@ async function sendTelegram(env, item, target) {
   if (zhBody) parts.push("---------------------------\n✨ [繁中翻譯]\n" + escapeHtml(zhBody));
 
   const fullText = parts.join("\n\n");
-  const extraText = parts.slice(1).join("\n\n");
+  const sourceHtmlLinkAlways = buildSourceHtmlLink(item.link);
+  const extraBody = parts.slice(1).join("\n\n");
+  const extraText = sourceHtmlLinkAlways ? (extraBody ? `${extraBody}\n\n${sourceHtmlLinkAlways}` : sourceHtmlLinkAlways) : extraBody;
   const replyMarkup = buildSourceReplyMarkup(item.link);
   const visibleLen =
     headerLines.join("\n").length +
@@ -1121,7 +1126,7 @@ async function runCheck(env, runAll = false) {
         pushed += 1;
         sentCount += 1;
         if (routeInfo.mirrorToGeneral) {
-          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds);
+          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds, item.link);
         }
         logEvent("tg_pushed", {
           name: target.name,
@@ -1197,7 +1202,7 @@ async function sendTelegramStory(env, story) {
   const storyZh = storyCaption ? await translateToZhTW(env, storyCaption) : "";
   const lines = [
     escapeHtml(`⏳ #${info.tag} | Instagram Story ${isVideo ? "影片" : "相片"}`),
-    escapeHtml(`團體：${info.group}（@${username}）`),
+    `${escapeHtml(`團體：${info.group}（`)}<code>${escapeHtml(`@${username}`)}</code>）`,
   ];
   if (hkTime) lines.push(escapeHtml(`📅 ${hkTime}（香港時間）`));
   if (storyCaption) {
@@ -1376,7 +1381,7 @@ async function runStoriesCheck(env, seedOnly = false) {
         seen.push(sid);
         pushed += 1;
         if (routeInfo.mirrorToGeneral) {
-          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds);
+          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds, s.story_permalink || "");
         }
         const takenTs = s.taken_at_ts || s.taken_at;
         const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
@@ -1620,7 +1625,7 @@ async function sendTelegramIgPost(env, post) {
 
   const headerLines = [
     escapeHtml(`📸 #${info.tag} | Instagram 新貼文`),
-    escapeHtml(`團體：${info.group}（@${username}）`),
+    `${escapeHtml(`團體：${info.group}（`)}<code>${escapeHtml(`@${username}`)}</code>）`,
   ];
   if (hkTime) headerLines.push(escapeHtml(`📅 ${hkTime}（香港時間）`));
 
@@ -1633,7 +1638,9 @@ async function sendTelegramIgPost(env, post) {
   }
 
   const fullText = parts.join("\n\n");
-  const extraText = parts.slice(1).join("\n\n");
+  const sourceHtmlLinkAlways = buildSourceHtmlLink(postUrl);
+  const extraBody = parts.slice(1).join("\n\n");
+  const extraText = sourceHtmlLinkAlways ? (extraBody ? `${extraBody}\n\n${sourceHtmlLinkAlways}` : sourceHtmlLinkAlways) : extraBody;
   const replyMarkup = buildSourceReplyMarkup(postUrl);
   const visibleLen =
     headerLines.join("\n").length +
@@ -1793,13 +1800,13 @@ async function runIgPostsCheck(env, seedOnly = false) {
       if (ok) {
         seen.push(pid);
         pushed += 1;
+        const postUrl = p.post_url || (p.code ? `https://www.instagram.com/p/${p.code}/` : "");
         if (routeInfo.mirrorToGeneral) {
-          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds);
+          await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds, postUrl);
         }
         const takenTs = p.taken_at;
         const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
         const cap = typeof p.caption === "string" ? p.caption.trim() : (p.caption?.text || "").trim();
-        const postUrl = p.post_url || (p.code ? `https://www.instagram.com/p/${p.code}/` : "");
         logEvent("tg_pushed", {
           name: info.name,
           platform: "ig_post",

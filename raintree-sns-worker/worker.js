@@ -196,7 +196,7 @@ function sleep(ms) {
 }
 
 function getRssHubBases(env) {
-  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.ktachibana.party";
+  const raw = env.RSSHUB_BASE_URLS || "https://rsshub.ktachibana.party,https://rsshub.rssforever.com";
   return raw
     .split(",")
     .map((s) => s.trim().replace(/\/+$/, ""))
@@ -330,7 +330,21 @@ function formatHkTime(rawDate) {
   return `${hk.getUTCFullYear()}-${p(hk.getUTCMonth() + 1)}-${p(hk.getUTCDate())} ${p(hk.getUTCHours())}:${p(hk.getUTCMinutes())}:${p(hk.getUTCSeconds())}`;
 }
 
-async function fetchFeedFromRssHub(bases, route) {
+function extractXStatusId(val) {
+  const m = String(val || "").match(/\/status\/(\d+)/i);
+  return m ? m[1] : "";
+}
+
+function isItemAlreadySeen(seen, item, platform) {
+  if (seen.includes(item.id)) return true;
+  if (platform === "x") {
+    const sid = extractXStatusId(item.id) || extractXStatusId(item.link);
+    if (sid && seen.some((s) => extractXStatusId(s) === sid)) return true;
+  }
+  return false;
+}
+
+async function fetchFeedFromRssHub(bases, route, target = null) {
   const errors = [];
   let rateLimited = false;
   for (const base of bases) {
@@ -341,7 +355,7 @@ async function fetchFeedFromRssHub(bases, route) {
           "User-Agent": "Mozilla/5.0 (compatible; IdolsSNSBot/1.0)",
           Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
         },
-        signal: AbortSignal.timeout(18000),
+        signal: AbortSignal.timeout(15000),
       });
       if (res.status === 429) {
         rateLimited = true;
@@ -357,6 +371,29 @@ async function fetchFeedFromRssHub(bases, route) {
       const msg = String(err);
       if (msg.includes("Timeout") || msg.includes("AbortError")) rateLimited = true;
       errors.push(`${base} -> ${msg}`);
+    }
+  }
+  // X 帳號最終獨立備援：若所有 RSSHub 節點均超時／限流，改試 FxTwitter 免費 RSS
+  if (target?.platform === "x" && target?.handle) {
+    const fxUrl = `https://fxtwitter.com/${encodeURIComponent(target.handle)}/feed.xml`;
+    try {
+      const res = await fetch(fxUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; IdolsSNSBot/1.0)",
+          Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      const text = await res.text();
+      if (res.ok && (text.includes("<rss") || text.includes("<feed"))) {
+        const items = parseRssOrAtom(text);
+        if (items.length) {
+          return { ok: true, base: "https://fxtwitter.com", items };
+        }
+      }
+      errors.push(`https://fxtwitter.com -> HTTP ${res.status} (${text.slice(0, 60).replace(/\s+/g, " ")})`);
+    } catch (err) {
+      errors.push(`https://fxtwitter.com -> ${err}`);
     }
   }
   return { ok: false, rateLimited, errors };
@@ -1032,7 +1069,7 @@ async function runCheck(env, runAll = false) {
     if (idx > 0) await sleep(3500);
     const meta = PLATFORM_META[target.platform];
     const route = meta.route(target.handle);
-    const feedRes = await fetchFeedFromRssHub(bases, route);
+    const feedRes = await fetchFeedFromRssHub(bases, route, target);
 
     if (!feedRes.ok) {
       const tk = `${target.platform}:${target.handle}`;
@@ -1111,7 +1148,7 @@ async function runCheck(env, runAll = false) {
 
     const newItems = [];
     for (const item of items) {
-      if (seen.includes(item.id)) break;
+      if (isItemAlreadySeen(seen, item, target.platform)) break;
       newItems.push(item);
     }
     newItems.reverse();

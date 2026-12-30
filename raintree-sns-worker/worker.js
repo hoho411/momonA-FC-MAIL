@@ -630,6 +630,35 @@ async function mirrorToGeneralTopic(env, chatId, messageIds, sourceUrl = "") {
   }
 }
 
+const SYNC_MOMO_TAGS = new Set(["綾瀬ことり", "遠藤莉乃", "鈴野みお"]);
+const SYNC_MOMO_PLATFORMS = new Set(["x", "ig_post"]);
+let lastPreparedSyncPayload = null;
+
+async function syncPostToIdolsBot(env, payload) {
+  if (!payload || !env.IDOLS_BOT || !env.ADMIN_SECRET) return false;
+  if (!SYNC_MOMO_TAGS.has(payload.tag) || !SYNC_MOMO_PLATFORMS.has(payload.platform)) return false;
+  try {
+    const res = await env.IDOLS_BOT.fetch("https://idols-bot/sync-push", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.ADMIN_SECRET}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) {
+      logEvent("sync_to_idols_ok", { tag: payload.tag, platform: payload.platform });
+      return true;
+    }
+    logEvent("sync_to_idols_failed", { tag: payload.tag, platform: payload.platform, status: res.status, error: data?.error || "" });
+    return false;
+  } catch (err) {
+    logEvent("sync_to_idols_error", { tag: payload.tag, platform: payload.platform, error: String(err) });
+    return false;
+  }
+}
+
 function resetSendMessageIds() {
   currentSendMessageIds = [];
 }
@@ -828,6 +857,18 @@ async function sendTelegram(env, item, target) {
   if (!mediaItems.length) {
     mediaItems = rssImages.map((url) => ({ type: "photo", url }));
   }
+
+  lastPreparedSyncPayload = {
+    tag: target.tag,
+    group: target.group,
+    handle: target.handle,
+    platform: target.platform,
+    hkTime,
+    rawBody,
+    zhBody,
+    mediaItems,
+    link: item.link || "",
+  };
 
   // 多圖 / 影片相簿（Telegram sendMediaGroup 不支援 reply_markup，改將連結直接嵌入 caption）
   if (mediaItems.length >= 2) {
@@ -1165,6 +1206,7 @@ async function runCheck(env, runAll = false) {
         if (routeInfo.mirrorToGeneral) {
           await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds, item.link);
         }
+        await syncPostToIdolsBot(env, lastPreparedSyncPayload);
         logEvent("tg_pushed", {
           name: target.name,
           platform: target.platform,
@@ -1660,6 +1702,18 @@ async function sendTelegramIgPost(env, post) {
     imgUrls.push(post.image_url);
   }
 
+  lastPreparedSyncPayload = {
+    tag: info.tag,
+    group: info.group,
+    handle: username,
+    platform: "ig_post",
+    hkTime,
+    rawBody: captionText,
+    zhBody: zhText,
+    mediaItems: imgUrls.map((url) => ({ type: "photo", url })),
+    link: postUrl,
+  };
+
   const headerLines = [
     escapeHtml(`📸 #${info.tag} | Instagram 新貼文`),
     `${escapeHtml(`團體：${info.group}（`)}<code>${escapeHtml(`@${username}`)}</code>）`,
@@ -1841,6 +1895,7 @@ async function runIgPostsCheck(env, seedOnly = false) {
         if (routeInfo.mirrorToGeneral) {
           await mirrorToGeneralTopic(env, routeInfo.chatId, currentSendMessageIds, postUrl);
         }
+        await syncPostToIdolsBot(env, lastPreparedSyncPayload);
         const takenTs = p.taken_at;
         const hkTime = takenTs ? formatHkTime(Number(takenTs) > 1e12 ? Number(takenTs) : Number(takenTs) * 1000) : "";
         const cap = typeof p.caption === "string" ? p.caption.trim() : (p.caption?.text || "").trim();

@@ -19,9 +19,6 @@ const IG_STORY_USERS = {
 
 const IG_POST_USERS = {
   "momona.1012": { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな" },
-  ayase_kotori_: { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり" },
-  endo_rino: { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃" },
-  suzuno_mio: { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお" },
 };
 
 const PLATFORM_META = {
@@ -31,15 +28,10 @@ const PLATFORM_META = {
 };
 
 const TARGETS = [
-  // 高嶺のなでしこ
+  // 高嶺のなでしこ（Rain Tree 兼推成員 綾瀬ことり / 遠藤莉乃 / 鈴野みお 由 raintree-sns-bot 即時同步推送）
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "x", handle: "momonamatsumoto" },
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "instagram", handle: "momona.1012" },
   { group: "高嶺のなでしこ", name: "松本ももな", tag: "松本ももな", platform: "tiktok", handle: "momona.1012" },
-
-  // Rain Tree 兼推成員（只加 X + IG Posts，Stories 同 TikTok 留返 raintree-sns-bot）
-  { group: "Rain Tree", name: "綾瀬ことり", tag: "綾瀬ことり", platform: "x", handle: "ayase_kotori_" },
-  { group: "Rain Tree", name: "遠藤莉乃", tag: "遠藤莉乃", platform: "x", handle: "endo_rino_" },
-  { group: "Rain Tree", name: "鈴野みお", tag: "鈴野みお", platform: "x", handle: "suzuno_mio" },
 ];
 
 const EVENT_LOGS_KV_KEY = "event_logs";
@@ -1501,6 +1493,121 @@ async function runIgPostsCheck(env, seedOnly = false) {
   return summary;
 }
 
+async function handleSyncPush(env, payload) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
+    return { ok: false, error: "missing TG_BOT_TOKEN or TG_CHAT_ID" };
+  }
+  const tag = String(payload?.tag || "").trim();
+  const group = String(payload?.group || "Rain Tree").trim();
+  const handle = String(payload?.handle || "").trim();
+  const platform = String(payload?.platform || "x").trim();
+  const hkTime = String(payload?.hkTime || "").trim();
+  const rawBody = String(payload?.rawBody || "").trim();
+  const zhBody = String(payload?.zhBody || "").trim();
+  const link = String(payload?.link || "").trim();
+  const mediaItems = Array.isArray(payload?.mediaItems) ? payload.mediaItems : [];
+
+  const isIg = platform === "ig_post" || platform === "instagram";
+  const isStory = platform === "ig_story";
+  const isTikTok = platform === "tiktok";
+  const icon = isStory ? "⏳" : isIg ? "📸" : isTikTok ? "🎵" : "𝕏";
+  const label = isStory ? "Instagram Story" : isIg ? "Instagram 新貼文" : isTikTok ? "TikTok 新動態" : "X 新動態";
+
+  const headerLines = [
+    escapeHtml(`${icon} #${tag} | ${label}`),
+    `${escapeHtml(`團體：${group}（`)}<code>${escapeHtml(`@${handle}`)}</code>）`,
+  ];
+  if (hkTime) headerLines.push(escapeHtml(`📅 ${hkTime}（香港時間）`));
+
+  const parts = [headerLines.join("\n")];
+  if (rawBody) parts.push("---------------------------\n💌 [原文]\n" + escapeHtml(rawBody));
+  if (zhBody) parts.push("---------------------------\n✨ [繁中翻譯]\n" + escapeHtml(zhBody));
+
+  const fullText = parts.join("\n\n");
+  const extraText = parts.slice(1).join("\n\n");
+  const replyMarkup = buildSourceReplyMarkup(link);
+  const visibleLen =
+    headerLines.join("\n").length +
+    (rawBody ? rawBody.length + 45 : 0) +
+    (zhBody ? zhBody.length + 45 : 0);
+  const fitsCaption = visibleLen <= 980;
+  const apiBase = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}`;
+  let ok = false;
+
+  if (mediaItems.length >= 2) {
+    const sourceHtmlLink = fitsCaption ? buildSourceHtmlLink(link) : "";
+    const groupCaption = fitsCaption
+      ? (sourceHtmlLink ? `${fullText}\n\n${sourceHtmlLink}` : fullText)
+      : headerLines.join("\n");
+    const groupExtra = fitsCaption ? "" : extraText;
+    const groupReplyMarkup = sourceHtmlLink ? undefined : replyMarkup;
+    const mg = await sendTelegramMediaGroup(env, mediaItems, groupCaption, groupExtra, groupReplyMarkup);
+    ok = Boolean(mg?.ok);
+  }
+
+  if (!ok && mediaItems.length === 1) {
+    const first = mediaItems[0];
+    const captionForMedia = fitsCaption ? fullText : headerLines.join("\n");
+    if (first.type === "video") {
+      try {
+        const vPayload = { chat_id: env.TG_CHAT_ID, video: first.url, caption: captionForMedia, parse_mode: "HTML" };
+        if (fitsCaption && replyMarkup) vPayload.reply_markup = replyMarkup;
+        const r = await fetch(`${apiBase}/sendVideo`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(vPayload),
+        });
+        if (r.ok) {
+          ok = fitsCaption ? true : await sendLongTelegramText(env, extraText, replyMarkup);
+        }
+      } catch {
+        // fallback below
+      }
+    } else {
+      try {
+        const pPayload = { chat_id: env.TG_CHAT_ID, photo: first.url, caption: captionForMedia, parse_mode: "HTML" };
+        if (fitsCaption && replyMarkup) pPayload.reply_markup = replyMarkup;
+        let r = await fetch(`${apiBase}/sendPhoto`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(pPayload),
+        });
+        if (!r.ok) {
+          const imgRes = await fetch(first.url, {
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (imgRes.ok) {
+            const buf = await imgRes.arrayBuffer();
+            if (buf.byteLength > 0 && buf.byteLength <= 10 * 1024 * 1024) {
+              const form = new FormData();
+              form.append("chat_id", env.TG_CHAT_ID);
+              form.append("caption", captionForMedia);
+              form.append("parse_mode", "HTML");
+              if (fitsCaption && replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
+              form.append("photo", new Blob([buf], { type: "image/jpeg" }), "sync.jpg");
+              r = await fetch(`${apiBase}/sendPhoto`, { method: "POST", body: form });
+            }
+          }
+        }
+        if (r.ok) {
+          ok = fitsCaption ? true : await sendLongTelegramText(env, extraText, replyMarkup);
+        }
+      } catch {
+        // fallback below
+      }
+    }
+  }
+
+  if (!ok) {
+    ok = await sendLongTelegramText(env, fullText, replyMarkup);
+  }
+
+  logEvent(ok ? "tg_sync_pushed" : "tg_sync_push_failed", { tag, platform, handle });
+  await flushLogs(env);
+  return { ok };
+}
+
 function isAuthorizedAdmin(request, env) {
   const secret = String(env.ADMIN_SECRET || "").trim();
   if (!secret) return false;
@@ -1518,6 +1625,11 @@ export default {
     }
     if (!isAuthorizedAdmin(request, env)) {
       return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+    }
+    if (url.pathname === "/sync-push" && request.method === "POST") {
+      const payload = await request.json().catch(() => null);
+      if (!payload) return Response.json({ ok: false, error: "invalid json" }, { status: 400 });
+      return Response.json(await handleSyncPush(env, payload));
     }
     if (url.pathname === "/status") {
       const raw = env.STATE_KV ? await env.STATE_KV.get(STATUS_KV_KEY) : null;

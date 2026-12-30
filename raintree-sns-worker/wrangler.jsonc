@@ -20,6 +20,12 @@
       "id": "127c613bf7364caaafd0a3f59de0e4d5"
     }
   ],
+  "services": [
+    {
+      "binding": "IDOLS_BOT",
+      "service": "idols-sns-bot"
+    }
+  ],
   "vars": {
     "RSSHUB_BASE_URLS": "https://rsshub.ktachibana.party,https://rsshub.rssforever.com"
   }
